@@ -1,0 +1,23 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Local database / data
+*.db
+*.sqlite3
+
+# Evolution / docker local data
+evolution_instances/
+postgres_data/
+
+# OS
+.DS_Store
+Thumbs.db
