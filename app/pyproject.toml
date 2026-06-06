@@ -11,6 +11,7 @@ dependencies = [
     "httpx>=0.28",
     "apscheduler>=3.11",
     "phonenumbers>=8.13",      # robust E.164 validation/formatting
+    "psycopg[binary]>=3.2",    # Postgres driver (used on the VPS; SQLite for local dev)
 ]
 
 [dependency-groups]

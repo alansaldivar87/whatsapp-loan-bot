@@ -32,7 +32,18 @@ uv run uvicorn loanbot.main:app --reload   # levanta la API en http://localhost:
 
 Verifica: `GET http://localhost:8000/health` → `{"status":"ok"}`.
 
+## Levantar todo (Docker)
+
+```powershell
+# 1) copia .env.example a .env y edita ADMIN_PHONES (número del prestamista)
+# 2) inicia Docker Desktop
+docker compose up -d --build      # postgres + redis + evolution + app
+docker compose ps                 # espera "healthy"
+pwsh .\infra\connect.ps1          # crea instancia, fija webhook, muestra QR a escanear
+docker compose logs -f app        # al escribirle al bot, verás el mensaje en el log
+```
+
 ## Estado
 
-Milestone 1 (scaffold) completo. Siguientes pasos en
+Milestones 1–3 completos (scaffold, stack Docker, webhook de entrada). Plan completo en
 `.claude/plans/open-source-but-headahcesd-fizzy-acorn.md`.

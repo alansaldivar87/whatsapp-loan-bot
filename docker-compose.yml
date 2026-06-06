@@ -83,6 +83,28 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
 
+  app:
+    build:
+      context: ./app
+    container_name: loanbot_app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # Override the host-dev defaults from .env with docker-network values.
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/loanbot
+      EVOLUTION_BASE_URL: http://evolution-api:8080
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
 volumes:
   postgres_data:
   redis_data:
