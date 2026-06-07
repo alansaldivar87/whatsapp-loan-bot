@@ -1,4 +1,4 @@
-"""Evolution API webhook: parse incoming WhatsApp events into a normalized message.
+"""Evolution API webhook: parse incoming WhatsApp events and dispatch to the command engine.
 
 Evolution posts every subscribed event to our single ``/webhook`` endpoint. We only act
 on ``messages.upsert`` (an inbound message). Parsing is defensive: Evolution's payloads
@@ -12,22 +12,17 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel
+from sqlmodel import Session
 
+from loanbot.commands import handle_message
 from loanbot.config import get_settings
+from loanbot.db import engine
+from loanbot.evolution_client import EvolutionClient
 from loanbot.phones import jid_to_e164
+from loanbot.schema import InboundMessage
 
 logger = logging.getLogger("loanbot.webhook")
 router = APIRouter()
-
-
-class InboundMessage(BaseModel):
-    instance: str | None
-    sender_jid: str
-    sender_e164: str | None       # None for groups / unparseable numbers
-    push_name: str | None
-    text: str                     # always a (possibly empty) string
-    from_me: bool
 
 
 def _extract_text(message: dict[str, Any]) -> str:
@@ -95,12 +90,18 @@ async def webhook(request: Request) -> dict[str, bool]:
     if msg is None:
         return {"ok": True}  # not an inbound message we care about
 
-    # Milestone 4 will dispatch to the command/guided-flow handler here.
     logger.info(
         "inbound from=%s (%s) fromMe=%s text=%r",
-        msg.sender_e164 or msg.sender_jid,
-        msg.push_name,
-        msg.from_me,
-        msg.text,
+        msg.sender_e164 or msg.sender_jid, msg.push_name, msg.from_me, msg.text,
     )
+
+    settings = get_settings()
+    with Session(engine) as session:
+        replies = handle_message(session, settings, msg)
+
+    if replies:
+        client = EvolutionClient(settings)
+        for out in replies:
+            await client.send_text(out.to, out.text)
+
     return {"ok": True}
