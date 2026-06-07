@@ -11,7 +11,14 @@ from datetime import UTC, date, datetime
 
 from sqlmodel import Session, select
 
-from loanbot.models import ConvState, Customer, Loan, LoanStatus
+from loanbot.models import (
+    ConvState,
+    Customer,
+    Loan,
+    LoanStatus,
+    ReminderKind,
+    ReminderLog,
+)
 
 
 # --- Customers ---
@@ -77,6 +84,59 @@ def set_loan_status(session: Session, loan_id: int, status: LoanStatus) -> None:
         loan.status = status
         session.add(loan)
         session.commit()
+
+
+# --- Reminders (daily scan + idempotency) ---
+def reminder_already_sent(
+    session: Session, loan_id: int, kind: ReminderKind, on: date
+) -> bool:
+    """True if a reminder of this kind was already logged for this loan on this date."""
+    row = session.exec(
+        select(ReminderLog).where(
+            ReminderLog.loan_id == loan_id,
+            ReminderLog.kind == kind,
+            ReminderLog.sent_on == on,
+        )
+    ).first()
+    return row is not None
+
+
+def last_reminder_on(
+    session: Session, loan_id: int, kind: ReminderKind
+) -> date | None:
+    """Most recent date a reminder of this kind was sent for this loan (for N-day spacing)."""
+    row = session.exec(
+        select(ReminderLog)
+        .where(ReminderLog.loan_id == loan_id, ReminderLog.kind == kind)
+        .order_by(ReminderLog.sent_on.desc())  # type: ignore[attr-defined]
+    ).first()
+    return row.sent_on if row is not None else None
+
+
+def record_reminder(
+    session: Session, loan_id: int, kind: ReminderKind, on: date, message: str
+) -> None:
+    """Write the audit row. The (loan, kind, sent_on) unique constraint is the final
+    idempotency backstop even if a concurrent run slips past the pre-send check."""
+    log = ReminderLog(loan_id=loan_id, kind=kind, sent_on=on, message=message)
+    session.add(log)
+    session.commit()
+
+
+def flip_overdue(session: Session, today: date) -> int:
+    """Move past-due ACTIVE loans to OVERDUE so status reflects reality. Returns count."""
+    rows = session.exec(
+        select(Loan).where(
+            Loan.status == LoanStatus.ACTIVE,
+            Loan.due_date < today,
+        )
+    ).all()
+    for loan in rows:
+        loan.status = LoanStatus.OVERDUE
+        session.add(loan)
+    if rows:
+        session.commit()
+    return len(rows)
 
 
 # --- Conversation state (guided flows) ---

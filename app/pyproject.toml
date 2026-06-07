@@ -45,6 +45,11 @@ strict = true
 plugins = []
 mypy_path = "src"
 
+# APScheduler ships no type stubs / py.typed marker; don't fail strict mode on it.
+[[tool.mypy.overrides]]
+module = "apscheduler.*"
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 asyncio_mode = "auto"

@@ -1,0 +1,202 @@
+"""Reminder-engine tests: which loans fire, idempotency (no double-send), overdue
+spacing, status flip, and the token-guarded manual endpoint.
+
+``today`` is injected explicitly everywhere, so selection is fully deterministic with no
+timezone/clock flakiness. All sends are monkeypatched — zero network, zero ban risk.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import date, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Session, SQLModel, create_engine
+
+from loanbot import crud
+from loanbot.config import Settings, get_settings
+from loanbot.evolution_client import EvolutionClient
+from loanbot.main import app
+from loanbot.models import Loan, LoanStatus, ReminderKind
+from loanbot.reminders import plan_reminders, run_reminders
+
+TODAY = date(2026, 6, 6)        # fixed reference "today"
+CUST_A = "+525598765432"
+CUST_B = "+528112345678"
+
+
+# --- fixtures ---
+@pytest.fixture
+def session() -> Iterator[Session]:
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as s:
+        yield s
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(
+        admin_phones=["+525512345678"],
+        timezone="America/Mexico_City",
+        default_country="MX",
+        pre_due_days=3,
+        overdue_every_days=2,
+    )
+
+
+# --- helpers ---
+def _loan(
+    session: Session,
+    name: str,
+    phone: str,
+    due: date,
+    principal: float = 500.0,
+    status: LoanStatus = LoanStatus.ACTIVE,
+) -> Loan:
+    cust = crud.get_or_create_customer(session, name, phone)
+    assert cust.id is not None
+    loan = crud.create_loan(session, cust.id, principal, due)
+    assert loan.id is not None
+    if status is not LoanStatus.ACTIVE:
+        crud.set_loan_status(session, loan.id, status)
+    return loan
+
+
+def _patch_sends(monkeypatch: pytest.MonkeyPatch, *, ok: bool = True) -> list[str]:
+    """Replace network sends with a recorder. Returns the list of recipients sent to."""
+    recipients: list[str] = []
+
+    async def _fake_send(self: EvolutionClient, to: str, text: str) -> bool:
+        if ok:
+            recipients.append(to)
+        return ok
+
+    async def _noop() -> None:
+        return None
+
+    monkeypatch.setattr(EvolutionClient, "send_text", _fake_send)
+    monkeypatch.setattr(EvolutionClient, "throttle_delay", staticmethod(_noop))
+    return recipients
+
+
+# --- plan_reminders: selection rules ---
+def test_plan_pre_due(session: Session, settings: Settings) -> None:
+    _loan(session, "Juan", CUST_A, TODAY + timedelta(days=3))
+    planned = plan_reminders(session, settings, TODAY)
+    assert [p.kind for p in planned] == [ReminderKind.PRE_DUE]
+    assert "vence en 3 días" in planned[0].text
+
+
+def test_plan_due_today(session: Session, settings: Settings) -> None:
+    _loan(session, "Juan", CUST_A, TODAY)
+    planned = plan_reminders(session, settings, TODAY)
+    assert [p.kind for p in planned] == [ReminderKind.DUE]
+    assert "hoy" in planned[0].text
+
+
+def test_plan_overdue(session: Session, settings: Settings) -> None:
+    _loan(session, "Juan", CUST_A, TODAY - timedelta(days=1))
+    planned = plan_reminders(session, settings, TODAY)
+    assert [p.kind for p in planned] == [ReminderKind.OVERDUE]
+    assert "venció" in planned[0].text
+
+
+def test_plan_skips_off_schedule_days(session: Session, settings: Settings) -> None:
+    _loan(session, "Juan", CUST_A, TODAY + timedelta(days=5))  # not 3, not 0, not past
+    assert plan_reminders(session, settings, TODAY) == []
+
+
+def test_plan_skips_paid_and_cancelled(session: Session, settings: Settings) -> None:
+    _loan(session, "Pagado", CUST_A, TODAY, status=LoanStatus.PAID)
+    _loan(session, "Cancelado", CUST_B, TODAY, status=LoanStatus.CANCELLED)
+    assert plan_reminders(session, settings, TODAY) == []
+
+
+# --- idempotency + overdue spacing ---
+def test_plan_idempotent_same_day(session: Session, settings: Settings) -> None:
+    loan = _loan(session, "Juan", CUST_A, TODAY)
+    assert loan.id is not None
+    crud.record_reminder(session, loan.id, ReminderKind.DUE, TODAY, "ya enviado")
+    assert plan_reminders(session, settings, TODAY) == []  # not a second time today
+
+
+def test_overdue_respects_spacing(session: Session, settings: Settings) -> None:
+    loan = _loan(session, "Juan", CUST_A, TODAY - timedelta(days=10))
+    assert loan.id is not None
+    # last overdue notice was yesterday; with overdue_every_days=2 it must wait
+    crud.record_reminder(
+        session, loan.id, ReminderKind.OVERDUE, TODAY - timedelta(days=1), "ayer"
+    )
+    assert plan_reminders(session, settings, TODAY) == []
+    # two days after the last notice it fires again
+    later = TODAY + timedelta(days=1)
+    assert len(plan_reminders(session, settings, later)) == 1
+
+
+# --- run_reminders: side effects ---
+async def test_run_sends_and_is_idempotent(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recipients = _patch_sends(monkeypatch)
+    _loan(session, "Juan", CUST_A, TODAY)  # due today
+
+    first = await run_reminders(session, settings, TODAY)
+    assert first["sent"] == 1
+    assert recipients == [CUST_A]
+
+    second = await run_reminders(session, settings, TODAY)  # same day, already logged
+    assert second["sent"] == 0
+    assert recipients == [CUST_A]  # no extra send
+
+
+async def test_run_failed_send_is_retried(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_sends(monkeypatch, ok=False)  # every send fails
+    _loan(session, "Juan", CUST_A, TODAY)
+
+    first = await run_reminders(session, settings, TODAY)
+    assert first["sent"] == 0 and first["failed"] == 1
+
+    # failure wasn't logged, so a later successful run still delivers it
+    recipients = _patch_sends(monkeypatch, ok=True)
+    second = await run_reminders(session, settings, TODAY)
+    assert second["sent"] == 1 and recipients == [CUST_A]
+
+
+async def test_run_flips_overdue_status(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_sends(monkeypatch)
+    loan = _loan(session, "Juan", CUST_A, TODAY - timedelta(days=1))  # active + past due
+    assert loan.id is not None
+
+    result = await run_reminders(session, settings, TODAY)
+    assert result["flipped"] == 1
+
+    refreshed = session.get(Loan, loan.id)
+    assert refreshed is not None and refreshed.status == LoanStatus.OVERDUE
+
+
+# --- the manual trigger endpoint ---
+def test_endpoint_requires_token() -> None:
+    with TestClient(app) as client:
+        assert client.post("/admin/run-reminders").status_code == 401
+        bad = client.post("/admin/run-reminders", headers={"X-Admin-Token": "nope"})
+        assert bad.status_code == 401
+
+
+def test_endpoint_runs_with_token() -> None:
+    token = get_settings().admin_token
+    with TestClient(app) as client:
+        resp = client.post("/admin/run-reminders", headers={"X-Admin-Token": token})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["sent"] == 0  # the shared dev DB has no due loans
