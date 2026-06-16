@@ -6,6 +6,7 @@ Centralized so wording stays consistent and is easy to review. WhatsApp markdown
 
 from __future__ import annotations
 
+import math
 from datetime import date
 
 # --- General ---
@@ -50,7 +51,13 @@ def fmt_date(d: date) -> str:
 
 
 def fmt_money(amount: float, currency: str = "MXN") -> str:
-    return f"${amount:,.0f} {currency}"
+    # Whole amounts read naturally as "$500"; amounts with cents must keep them —
+    # rounding $500.75 to $501 in a payment reminder is a real-money bug.
+    # Guard isfinite first: int(inf)/int(nan) raise, so never call int() on a
+    # non-finite value (defense-in-depth — _parse_amount already rejects these).
+    if math.isfinite(amount) and amount == int(amount):
+        return f"${amount:,.0f} {currency}"
+    return f"${amount:,.2f} {currency}"
 
 
 def confirm_new_loan(name: str, phone: str, amount: float, due: date) -> str:

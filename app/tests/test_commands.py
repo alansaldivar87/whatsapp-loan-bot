@@ -185,6 +185,12 @@ def test_nuevo_bad_amount_reasks(session: Session, settings: Settings) -> None:
     assert _reply(session, settings, "un buen") == M.BAD_AMOUNT
     assert _reply(session, settings, "-5") == M.BAD_AMOUNT      # must be > 0
     assert _reply(session, settings, "0") == M.BAD_AMOUNT       # zero rejected
+    # float() parses these, but a non-finite principal would later crash fmt_money
+    # (int(inf) -> OverflowError -> HTTP 500) and brick `lista`. They must be rejected.
+    assert _reply(session, settings, "inf") == M.BAD_AMOUNT
+    assert _reply(session, settings, "infinity") == M.BAD_AMOUNT
+    assert _reply(session, settings, "1e400") == M.BAD_AMOUNT   # overflows to inf
+    assert _reply(session, settings, "nan") == M.BAD_AMOUNT
     assert _reply(session, settings, "500") == M.ASK_DUE
 
 
@@ -310,3 +316,47 @@ def test_reminder_text_branches(settings: Settings) -> None:
     assert "vence *hoy*" in due
     overdue = _reminder_text(settings, 500.0, today - timedelta(days=5), "Juan")
     assert "venció" in overdue
+
+
+# --- money formatting ---
+def test_fmt_money_whole_amounts_have_no_decimals() -> None:
+    assert M.fmt_money(500) == "$500 MXN"
+    assert M.fmt_money(1500.0) == "$1,500 MXN"
+
+
+def test_fmt_money_keeps_cents() -> None:
+    """Cents must never be silently rounded away in a payment reminder."""
+    assert M.fmt_money(500.75) == "$500.75 MXN"
+    assert M.fmt_money(1234.5) == "$1,234.50 MXN"
+
+
+def test_fmt_money_does_not_crash_on_non_finite() -> None:
+    """Defense-in-depth: even if a non-finite slips past _parse_amount, fmt_money must
+    not raise (int(inf) -> OverflowError) — it returns a string instead of 500ing."""
+    assert M.fmt_money(float("inf")) == "$inf MXN"
+    assert M.fmt_money(float("nan")) == "$nan MXN"
+
+
+# --- stale-flow expiry ---
+def test_stale_flow_is_discarded(session: Session, settings: Settings) -> None:
+    """A half-finished flow older than FLOW_TTL must not swallow the next message."""
+    from datetime import UTC, datetime
+
+    from loanbot.commands import FLOW_TTL
+
+    _reply(session, settings, "nuevo")  # now waiting for a customer name
+    st = crud.get_state(session, ADMIN)
+    assert st is not None
+    st.updated_at = datetime.now(UTC) - FLOW_TTL - timedelta(minutes=1)
+    session.add(st)
+    session.commit()
+
+    # Without expiry, "menú" would be captured as the customer's *name*.
+    assert _reply(session, settings, "menú") == M.MENU
+    assert crud.get_state(session, ADMIN) is None  # stale state was cleared
+
+
+def test_fresh_flow_is_not_discarded(session: Session, settings: Settings) -> None:
+    _reply(session, settings, "nuevo")
+    # Immediately answering continues the flow: the text is taken as the name.
+    assert _reply(session, settings, "Juan Pérez") == M.ASK_PHONE

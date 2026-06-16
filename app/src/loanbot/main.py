@@ -12,11 +12,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
+from sqlalchemy import text as sql_text
 from sqlmodel import Session
 
 from loanbot import __version__
 from loanbot.config import get_settings
 from loanbot.db import engine, init_db
+from loanbot.evolution_client import EvolutionClient
 from loanbot.reminders import run_reminders, today_in_tz
 from loanbot.scheduler import create_scheduler
 from loanbot.webhook import router as webhook_router
@@ -25,6 +27,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+logger = logging.getLogger("loanbot.main")
 
 
 @asynccontextmanager
@@ -43,8 +46,28 @@ app.include_router(webhook_router)
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok", "version": __version__}
+async def health() -> dict[str, object]:
+    """Liveness + readiness probe. Returns a structured dict the operator (or an
+    uptime check) can act on. ``status`` is ``ok`` only when both probes pass; any
+    failure flips it to ``degraded`` and the route still returns 200 so external
+    monitors can read the body."""
+    settings = get_settings()
+    db_ok = True
+    evo_ok = True
+    try:
+        with Session(engine) as session:
+            session.execute(sql_text("SELECT 1")).one()
+    except Exception as exc:  # noqa: BLE001 - health probe must never raise
+        logger.warning("health: db probe failed: %s", exc)
+        db_ok = False
+    try:
+        async with EvolutionClient(settings, timeout=2.0) as client:
+            evo_ok = await client.is_connected()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("health: evolution probe failed: %s", exc)
+        evo_ok = False
+    status = "ok" if (db_ok and evo_ok) else "degraded"
+    return {"status": status, "db": db_ok, "evolution": evo_ok, "version": __version__}
 
 
 @app.post("/admin/run-reminders")

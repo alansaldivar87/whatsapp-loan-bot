@@ -17,6 +17,7 @@ Selection rules (relative to ``today``):
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -98,25 +99,49 @@ def plan_reminders(
     return planned
 
 
+# Serialize reminder runs within this process so the daily scheduler and a manual
+# /admin/run-reminders can't interleave. The DB unique constraint on
+# (loan_id, kind, sent_on) is the real cross-process backstop (see claim-before-send
+# below); this lock just avoids the wasted work and interleaved logs of two runs racing
+# in the same event loop. One uvicorn worker => one event loop => this is sufficient.
+_run_lock = asyncio.Lock()
+
+
 async def run_reminders(
     session: Session, settings: Settings, today: date
 ) -> dict[str, int]:
     """Send today's due reminders. Returns a summary count dict."""
+    async with _run_lock:
+        return await _run_reminders_locked(session, settings, today)
+
+
+async def _run_reminders_locked(
+    session: Session, settings: Settings, today: date
+) -> dict[str, int]:
     flipped = crud.flip_overdue(session, today)
     planned = plan_reminders(session, settings, today)
 
-    client = EvolutionClient(settings)
     sent = 0
     failed = 0
-    for i, p in enumerate(planned):
-        if i > 0:
-            await EvolutionClient.throttle_delay()  # space out bulk sends (anti-ban)
-        ok = await client.send_text(p.customer_phone, p.text)
-        if ok:
-            crud.record_reminder(session, p.loan_id, p.kind, today, p.text)
-            sent += 1
-        else:
-            failed += 1  # not logged -> retried on the next run
+    attempts = 0  # actual send attempts, for throttle spacing (skips don't count)
+    async with EvolutionClient(settings) as client:
+        for p in planned:
+            # Claim the audit row BEFORE sending. The (loan, kind, sent_on) unique
+            # constraint means at most one run can claim a given reminder; if a
+            # concurrent run already claimed it, record_reminder returns False and we
+            # skip — never sending the same reminder twice. This closes the double-send
+            # race that existed when the send happened before the row was written.
+            if not crud.record_reminder(session, p.loan_id, p.kind, today, p.text):
+                continue
+            if attempts > 0:
+                await EvolutionClient.throttle_delay()  # space out bulk sends (anti-ban)
+            attempts += 1
+            if await client.send_text(p.customer_phone, p.text):
+                sent += 1
+            else:
+                # Send failed: release the claim so the next run retries it.
+                crud.delete_reminder(session, p.loan_id, p.kind, today)
+                failed += 1
 
     logger.info(
         "reminder run: flipped_overdue=%d planned=%d sent=%d failed=%d",

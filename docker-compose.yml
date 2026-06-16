@@ -5,6 +5,12 @@
 # Secrets/config come from a local .env (copy from .env.example). Compose auto-loads
 # .env in this directory for ${VAR} substitution below.
 
+# Pin the project name so container/volume names are deterministic regardless of the
+# directory the repo is cloned into (the VPS clones into loanbot/, dev uses
+# whatsapp-loan-bot/). This keeps the README backup commands (loanbot_evolution_instances,
+# loanbot_postgres) correct everywhere.
+name: loanbot
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -69,8 +75,15 @@ services:
       CACHE_REDIS_SAVE_INSTANCES: "true"
       CACHE_LOCAL_ENABLED: "false"
       # --- Only the Baileys (unofficial) engine; log level ---
-      LOG_LEVEL: ERROR
+      LOG_LEVEL: ERROR,WARN,INFO
+      LOG_BAILEYS: error
       DEL_INSTANCE: "false"
+      # CRITICAL: the WhatsApp Web version baked into this image (2.3000.1015901307) is
+      # stale; WhatsApp silently rejects the handshake, so no QR is ever generated and the
+      # instance stays "close" with /instance/connect returning {"count":0}. Pin the
+      # current live web version so pairing works. Refresh from:
+      #   https://web.whatsapp.com/sw.js  (client_revision) when pairing breaks again.
+      CONFIG_SESSION_PHONE_VERSION: ${WA_WEB_VERSION:-2.3000.1041284155}
     volumes:
       - evolution_instances:/evolution/instances
     healthcheck:
