@@ -171,6 +171,47 @@ async def test_run_failed_send_is_retried(
     assert second["sent"] == 1 and recipients == [CUST_A]
 
 
+async def test_run_claims_audit_row_before_sending(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The double-send fix: the audit row must be written BEFORE the send, so a
+    concurrent run loses the unique-constraint race and never sends a duplicate. We
+    assert, from inside the send, that the row already exists for this loan."""
+    loan = _loan(session, "Juan", CUST_A, TODAY)  # due today
+    assert loan.id is not None
+    seen_row_at_send: list[bool] = []
+
+    async def _checking_send(self: EvolutionClient, to: str, text: str) -> bool:  # noqa: ARG001
+        assert loan.id is not None
+        seen_row_at_send.append(
+            crud.reminder_already_sent(session, loan.id, ReminderKind.DUE, TODAY)
+        )
+        return True
+
+    async def _noop() -> None:
+        return None
+
+    monkeypatch.setattr(EvolutionClient, "send_text", _checking_send)
+    monkeypatch.setattr(EvolutionClient, "throttle_delay", staticmethod(_noop))
+
+    result = await run_reminders(session, settings, TODAY)
+    assert result["sent"] == 1
+    assert seen_row_at_send == [True]  # claimed before the send, not after
+
+
+async def test_run_failed_send_leaves_no_audit_row(
+    session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed send must roll back its claimed row, otherwise the reminder would be
+    marked delivered and never retried."""
+    _patch_sends(monkeypatch, ok=False)
+    loan = _loan(session, "Juan", CUST_A, TODAY)
+    assert loan.id is not None
+
+    await run_reminders(session, settings, TODAY)
+    assert crud.reminder_already_sent(session, loan.id, ReminderKind.DUE, TODAY) is False
+
+
 async def test_run_flips_overdue_status(
     session: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:

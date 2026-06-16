@@ -8,10 +8,11 @@ raising.
 
 from __future__ import annotations
 
+import hmac
 import logging
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from sqlmodel import Session
 
 from loanbot.commands import handle_message
@@ -79,7 +80,19 @@ def parse_inbound(payload: dict[str, Any]) -> InboundMessage | None:
 
 @router.post("/webhook")
 async def webhook(request: Request) -> dict[str, bool]:
-    """Receive Evolution events. Always returns 200 quickly so Evolution won't retry."""
+    """Receive Evolution events. Returns 200 quickly so Evolution won't retry.
+
+    If WEBHOOK_TOKEN is configured, a forged request that omits or mismatches the
+    X-Webhook-Token header is rejected with 401 before any processing (defense-in-depth
+    on top of the 127.0.0.1-only binding). Constant-time compare avoids leaking the token
+    via response timing."""
+    settings = get_settings()
+    if settings.webhook_token:
+        provided = request.headers.get("x-webhook-token", "")
+        if not hmac.compare_digest(provided, settings.webhook_token):
+            logger.warning("webhook: rejected request with missing/invalid token")
+            raise HTTPException(status_code=401, detail="unauthorized")
+
     try:
         payload = await request.json()
     except Exception:
@@ -90,18 +103,26 @@ async def webhook(request: Request) -> dict[str, bool]:
     if msg is None:
         return {"ok": True}  # not an inbound message we care about
 
+    # Skip dispatch for messages with no text (sticker, voice note, image w/o caption).
+    # Ack with 200 so Evolution doesn't retry; log a debug line.
+    if not msg.text:
+        logger.debug(
+            "webhook: empty text from %s (%s); skipping dispatch",
+            msg.sender_e164 or msg.sender_jid, msg.push_name,
+        )
+        return {"ok": True}
+
     logger.info(
         "inbound from=%s (%s) fromMe=%s text=%r",
         msg.sender_e164 or msg.sender_jid, msg.push_name, msg.from_me, msg.text,
     )
 
-    settings = get_settings()
     with Session(engine) as session:
         replies = handle_message(session, settings, msg)
 
     if replies:
-        client = EvolutionClient(settings)
-        for out in replies:
-            await client.send_text(out.to, out.text)
+        async with EvolutionClient(settings) as client:
+            for out in replies:
+                await client.send_text(out.to, out.text)
 
     return {"ok": True}

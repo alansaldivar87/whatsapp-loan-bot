@@ -10,8 +10,9 @@ an always-available *salir* to abort.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlmodel import Session
@@ -28,6 +29,19 @@ from loanbot.schema import InboundMessage
 class Outgoing:
     to: str   # E.164
     text: str
+
+
+# A half-finished flow older than this is abandoned, not in progress: discard it so the
+# admin's next message starts fresh instead of being swallowed as e.g. a customer name.
+FLOW_TTL = timedelta(hours=12)
+
+
+def _state_is_stale(state: ConvState, now: datetime) -> bool:
+    updated = state.updated_at
+    # SQLite returns naive datetimes; we always store UTC, so re-attach the zone.
+    if updated.tzinfo is None:
+        updated = updated.replace(tzinfo=UTC)
+    return now - updated > FLOW_TTL
 
 
 # --- small parsers ---
@@ -53,7 +67,12 @@ def _parse_amount(text: str) -> float | None:
         value = float(cleaned)
     except ValueError:
         return None
-    return value if value > 0 else None
+    # float() happily parses "inf"/"infinity"/"1e400" -> these later overflow in
+    # fmt_money (int(inf) raises OverflowError -> HTTP 500, wedged flow) and an infinite
+    # principal would brick `lista`. Require a finite, positive amount.
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
 
 
 def _parse_due_date(text: str) -> date | None:
@@ -96,6 +115,9 @@ def handle_message(
         return _reply(sender, M.ABORTED)
 
     state = crud.get_state(session, sender)
+    if state is not None and _state_is_stale(state, datetime.now(UTC)):
+        crud.clear_state(session, sender)
+        state = None
     if state is not None:
         return _continue_flow(session, settings, sender, state, text)
     return _start(session, settings, sender, text)

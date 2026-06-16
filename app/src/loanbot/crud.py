@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, date, datetime
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from loanbot.models import (
@@ -115,12 +116,40 @@ def last_reminder_on(
 
 def record_reminder(
     session: Session, loan_id: int, kind: ReminderKind, on: date, message: str
-) -> None:
+) -> bool:
     """Write the audit row. The (loan, kind, sent_on) unique constraint is the final
-    idempotency backstop even if a concurrent run slips past the pre-send check."""
+    idempotency backstop even if a concurrent run slips past the pre-send check.
+
+    Returns True if the row was newly inserted. Returns False if a concurrent run
+    already inserted it (unique-constraint race): the message was sent, but the
+    caller should NOT double-count it as a fresh send in its summary.
+    """
     log = ReminderLog(loan_id=loan_id, kind=kind, sent_on=on, message=message)
     session.add(log)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        return False
+    return True
+
+
+def delete_reminder(
+    session: Session, loan_id: int, kind: ReminderKind, on: date
+) -> None:
+    """Remove an audit row that was claimed before a send which then failed, so the
+    reminder is retried on the next run instead of being silently marked delivered.
+    Used by run_reminders' claim-before-send path; a no-op if the row is already gone."""
+    row = session.exec(
+        select(ReminderLog).where(
+            ReminderLog.loan_id == loan_id,
+            ReminderLog.kind == kind,
+            ReminderLog.sent_on == on,
+        )
+    ).first()
+    if row is not None:
+        session.delete(row)
+        session.commit()
 
 
 def flip_overdue(session: Session, today: date) -> int:

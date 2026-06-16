@@ -18,6 +18,14 @@ __pycache__/
 evolution_instances/
 postgres_data/
 
+# WhatsApp pairing QR — a live credential (anyone who scans it links the bot's
+# session). connect.ps1 writes it to infra/qr.png; never commit it.
+qr.png
+infra/qr.png
+
+# Local agent tooling (not part of the deliverable)
+.harness/
+
 # OS
 .DS_Store
 Thumbs.db
