@@ -6,6 +6,10 @@ a los clientes, todos los días a las 09:00.
 
 > Idioma de los mensajes: **español mexicano (tú)**. Zona horaria: `America/Mexico_City`.
 
+> 📖 **¿Eres el prestamista y solo quieres saber cómo usarlo?** Lee la
+> **[Guía de uso (GUIA.md)](GUIA.md)** — sin tecnicismos, paso a paso, con el QR explicado
+> clarito. Este README es la guía **técnica** de instalación y operación del servidor.
+
 ## Arquitectura
 
 ```
