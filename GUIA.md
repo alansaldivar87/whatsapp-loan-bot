@@ -2,8 +2,8 @@
 
 **Para el prestamista. Sin tecnicismos.**
 
-Esta guía te explica cómo usar el bot en el día a día: cómo se conecta la primera vez
-(el famoso QR), cómo registrar préstamos, cómo ver quién te debe y qué hace el bot solito.
+Esta guía te explica cómo usar el bot en el día a día: cómo se conecta la primera vez,
+cómo registrar préstamos, cómo ver quién te debe y qué hace el bot solito.
 
 No tienes que instalar nada ni aprender ninguna app: le escribes al bot por WhatsApp
 como si fuera un contacto más.
@@ -28,61 +28,42 @@ como si fuera un contacto más.
 El sistema usa **dos números de WhatsApp distintos**. Tenlo claro y todo lo demás se entiende solo:
 
 1. **La línea del bot** 🤖
-   Es el WhatsApp desde el cual **salen los recordatorios** a tus clientes. Vive en un
-   teléfono (o un chip) y es la que se conecta una sola vez con el QR. Tus clientes verán
-   los recordatorios llegar **desde este número**.
+   Es el número desde el cual **salen los recordatorios** a tus clientes. Es un **chip
+   barato dedicado al bot** que se registra una sola vez en el sistema **oficial** de
+   WhatsApp para empresas. Tus clientes verán los recordatorios llegar **desde este
+   número**.
 
 2. **Tu línea de administrador** 👤
    Es **tu WhatsApp de siempre**, desde donde tú le **das órdenes** al bot (registrar,
    listar, marcar pagado…). Le escribes a la línea del bot como a cualquier contacto.
 
-> ⚠️ **Tienen que ser dos números diferentes.** En WhatsApp no puedes escribirte a ti
-> mismo, así que el número que manda las órdenes no puede ser el mismo que el del bot.
->
-> Lo más cómodo: que el bot tenga **su propia línea** (un chip barato o un teléfono
-> viejito que tengas guardado). Así tú lo manejas desde tu WhatsApp normal. Si prefieres
-> que el bot use tu número personal, entonces las órdenes tendrías que darlas desde otro
-> teléfono. Tú dime cuál se te acomoda y yo lo dejo listo.
+> ⚠️ **Tienen que ser dos números diferentes.** El número del bot queda registrado en el
+> sistema para empresas de WhatsApp y **deja de servir en la app normal** — por eso no
+> puede ser tu número personal ni tu línea Business actual. Un chip nuevo (~$50 pesos,
+> una sola vez) y asunto arreglado: tú sigues con tu WhatsApp de siempre, sin tocarlo.
 
 ---
 
-## 2. La conexión inicial — el QR (se hace UNA sola vez)
+## 2. La conexión inicial (se hace UNA sola vez)
 
-Esto es lo que conecta **la línea del bot** al servidor que lo mantiene prendido día y
-noche. Es **exactamente** como conectar WhatsApp en una computadora (WhatsApp Web): apuntas
-la cámara del celular a un código y listo.
+El bot usa el **canal oficial de WhatsApp para empresas** — el mismo que usan los bancos
+y las tiendas para mandarte avisos. No hay QR ni nada que escanear: la conexión la doy de
+alta yo directamente con WhatsApp (Meta), y el número queda funcionando **en la nube**.
 
-**¿Por qué hay que hacerlo?** Para que el bot pueda mandar mensajes por esa línea aunque el
-teléfono esté guardado en un cajón. El bot no vive en el teléfono: vive en el servidor. El
-QR solo le da permiso de usar tu WhatsApp para mandar los recordatorios.
+**Lo único que se necesita de tu lado:**
 
-### Paso a paso (en el teléfono de la línea del bot)
-
-1. Abre **WhatsApp**.
-2. Entra a **Configuración** (en iPhone, abajo a la derecha; en Android, los tres puntitos
-   ⋮ arriba a la derecha → *Ajustes*).
-3. Toca **Dispositivos vinculados**.
-4. Toca **Vincular un dispositivo**.
-5. Te va a pedir tu huella, tu cara o tu PIN, para confirmar que eres tú. Ponlo.
-6. Apunta la cámara al **código QR** que yo te voy a mostrar en la pantalla. En cuanto lo
-   reconozca… **¡listo!** Ya quedó conectado.
-
-### ¿No tienes la cámara a la mano? (opción con código)
-
-Si lo hacemos a distancia y no puedes escanear, en el paso 4 toca **"Vincular con número
-de teléfono"**: te va a pedir un **código de 8 caracteres** que yo te paso. Lo escribes y
-queda igual.
+1. Un **chip nuevo** para el bot (~$50 pesos, cualquier compañía; solo necesita recibir
+   un SMS, ni siquiera plan de datos).
+2. Ponerlo un momento en cualquier teléfono: al registrarlo, WhatsApp manda un **código
+   por SMS** a ese chip. Me pasas el código y listo.
 
 ### Después de conectar
 
-- En tu lista de **Dispositivos vinculados** vas a ver al bot aparecer (algo como
-  "Chrome" o un dispositivo de escritorio). Eso confirma que está conectado. ✅
+- **El chip puede quedarse guardado en un cajón.** El número ya vive en la nube; no hay
+  teléfono que deba estar prendido, ni sesión que se pueda "cerrar".
 - **No se vuelve a hacer.** Aunque se reinicie el servidor, la conexión se mantiene.
-- ❗ **No le des "Cerrar sesión"** a ese dispositivo vinculado: eso desconecta al bot y
-  habría que volver a escanear.
-- El teléfono de la línea del bot necesita **prenderse de vez en cuando** (cada par de
-  semanas) con internet un ratito, porque WhatsApp pide que el teléfono "siga existiendo".
-  Pero el bot trabaja en el servidor 24/7, no en el teléfono.
+- Al ser el canal oficial, tus clientes pueden ver el nombre de tu negocio en el número
+  del bot, y no hay riesgo de que WhatsApp lo bloquee por "raro".
 
 ---
 
@@ -282,19 +263,21 @@ necesitas llevar abonos parciales, dímelo y lo agregamos más adelante.
 Sí, todo eso se configura. Tú me dices y lo ajusto.
 
 **¿Cuánto cuesta tenerlo prendido?**
-La única renta es la del servidorcito donde vive el bot: alrededor de **€4–5 al mes**
-(unos $90–100 pesos). Nada de licencias ni mensualidades extra.
+Muy poco. El chip del bot (~$50 pesos, una sola vez) y lo que cobra WhatsApp por cada
+recordatorio en su canal oficial: unos **$0.15 pesos por mensaje**, que con ~25 clientes
+sale en **$20–60 pesos al mes**. Tus órdenes al bot (registrar, lista, pagado…) y sus
+respuestas **no cuestan nada**. El servidor lo tenemos en un plan gratuito; si algún día
+hiciera falta uno de paga, hablamos de unos $90–100 pesos al mes — te avisaría antes.
 
 **¿Es seguro? ¿Cualquiera puede darle órdenes?**
 No. **Solo el número que registramos como administrador** (el tuyo) puede operar el bot. Si
 otra persona le escribe, recibe una respuesta cortés y nada más.
 
 **¿Hay algún riesgo con WhatsApp?**
-El bot usa una conexión **no oficial** de WhatsApp (la misma tecnología de muchas
-herramientas parecidas). Existe un riesgo de que WhatsApp limite la cuenta si detecta
-"spam". Con tus ~25 clientes y mensajes espaciados, el riesgo práctico es **bajo**, pero por
-si las dudas conviene usar una línea que no te duela perder. Si algún día crece mucho, se
-puede migrar al servicio **oficial** de WhatsApp sin rehacer todo.
+No. El bot usa el **canal oficial de WhatsApp para empresas** (el de Meta, el mismo que
+usan bancos y tiendas), así que no hay riesgo de bloqueo por usar herramientas "hechizas".
+Tu línea personal y tu línea Business de siempre **no se tocan para nada** — el bot tiene
+su propio número.
 
 ---
 
@@ -302,8 +285,8 @@ puede migrar al servicio **oficial** de WhatsApp sin rehacer todo.
 
 | Síntoma | Qué hacer |
 |---|---|
-| El bot **no responde** a tus mensajes | Revisa que el teléfono de la línea del bot tenga internet. Si sigue sin contestar, avísame. |
-| **Dejó de mandar** recordatorios | Lo más probable es que se haya cerrado la sesión de WhatsApp. Me avisas y lo reconecto (volvemos a escanear el QR — 1 minuto). |
+| El bot **no responde** a tus mensajes | Avísame y lo reviso en el servidor — no hay nada que tengas que hacer de tu lado. |
+| **Dejó de mandar** recordatorios | Me avisas y lo reviso en el servidor. Con el canal oficial no hay sesión que se "caiga"; suele ser cosa de minutos. |
 | Te equivocaste escribiendo algo | Escribe **salir** y empiezas de nuevo. |
 | El bot dice **"No entendí eso"** | Escribe **menú** para ver las opciones otra vez. |
 | Aparece **⚠️ VENCIDO** en alguien que ya te pagó | Se te pasó marcarlo: escribe **pagado** y selecciónalo. |
@@ -315,9 +298,10 @@ reviso rapidísimo.
 
 ## 12. Mini glosario
 
-- **QR**: el código cuadrado que escaneas con la cámara para conectar la línea del bot
-  (igual que WhatsApp Web).
-- **Vincular**: conectar la línea del bot al servidor. Se hace una sola vez.
+- **Canal oficial (Meta)**: el servicio de WhatsApp para empresas por el que manda
+  mensajes el bot — el mismo que usan bancos y tiendas.
+- **La línea del bot**: el chip dedicado del bot. Se registra una vez y después vive en
+  la nube; el chip se guarda.
 - **Servidor**: la "computadora" siempre prendida donde vive el bot (para que funcione
   aunque tu teléfono esté apagado).
 - **Administrador**: tú. El único número autorizado para darle órdenes al bot.
