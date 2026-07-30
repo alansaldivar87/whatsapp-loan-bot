@@ -10,7 +10,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -26,7 +26,24 @@ class Settings(BaseSettings):
     # development; on the VPS this is overridden with the Postgres URL.
     database_url: str = "sqlite:///./loanbot.db"
 
-    # --- Evolution API (WhatsApp engine) ---
+    # --- WhatsApp provider selection ---
+    # "meta"      -> official WhatsApp Cloud API (production path since 2026-07; the
+    #                unofficial pairing broke globally in April 2026).
+    # "evolution" -> legacy unofficial Evolution/Baileys stack (kept for local sims).
+    whatsapp_provider: str = "evolution"
+
+    # --- Meta WhatsApp Cloud API (official) ---
+    meta_api_version: str = "v23.0"
+    meta_access_token: str = ""      # System User token (or temp token during setup)
+    meta_phone_number_id: str = ""   # the bot line's Phone Number ID (not the number)
+    meta_waba_id: str = ""           # WhatsApp Business Account ID (template mgmt)
+    meta_verify_token: str = ""      # shared secret echoed in the webhook GET handshake
+    meta_app_secret: str = ""        # validates X-Hub-Signature-256 on webhook POSTs
+    # Optional pre-approved utility template for business-initiated reminders
+    # (outside the 24h service window). Empty = send free-form text (Fase 3 wires this).
+    meta_reminder_template: str = ""
+
+    # --- Evolution API (legacy WhatsApp engine) ---
     evolution_base_url: str = "http://localhost:8080"
     evolution_api_key: str = ""
     evolution_instance: str = "loanbot"
@@ -62,6 +79,37 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             return [p.strip() for p in value.split(",") if p.strip()]
         return value
+
+    @field_validator("whatsapp_provider", mode="after")
+    @classmethod
+    def _known_provider(cls, value: str) -> str:
+        provider = value.strip().lower()
+        if provider not in {"evolution", "meta"}:
+            raise ValueError(
+                f"WHATSAPP_PROVIDER must be 'meta' or 'evolution', got {value!r}"
+            )
+        return provider
+
+    @model_validator(mode="after")
+    def _require_meta_credentials(self) -> Settings:
+        """Fail loudly at boot when provider=meta but its credentials are missing —
+        otherwise every send would just 401 at runtime."""
+        if self.whatsapp_provider == "meta":
+            missing = [
+                name
+                for name, val in (
+                    ("META_ACCESS_TOKEN", self.meta_access_token),
+                    ("META_PHONE_NUMBER_ID", self.meta_phone_number_id),
+                    ("META_VERIFY_TOKEN", self.meta_verify_token),
+                )
+                if not val
+            ]
+            if missing:
+                raise ValueError(
+                    "WHATSAPP_PROVIDER=meta requires " + ", ".join(missing)
+                    + " (see .env.example, section 'Meta WhatsApp Cloud API')"
+                )
+        return self
 
     @field_validator("admin_token", mode="after")
     @classmethod
