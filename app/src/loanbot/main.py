@@ -1,8 +1,9 @@
 """FastAPI application entrypoint.
 
 The lifespan handler creates DB tables and starts the APScheduler daily reminder job on
-startup, and shuts the scheduler down on exit. Routes: the Evolution ``/webhook``, a
-``/health`` probe, and a token-guarded ``/admin/run-reminders`` to trigger a scan on demand.
+startup, and shuts the scheduler down on exit. Routes: the WhatsApp ``/webhook`` (Meta
+Cloud API or legacy Evolution shape), a ``/health`` probe, and a token-guarded
+``/admin/run-reminders`` to trigger a scan on demand.
 """
 
 from __future__ import annotations
@@ -18,9 +19,9 @@ from sqlmodel import Session
 from loanbot import __version__
 from loanbot.config import get_settings
 from loanbot.db import engine, init_db
-from loanbot.evolution_client import EvolutionClient
 from loanbot.reminders import run_reminders, today_in_tz
 from loanbot.scheduler import create_scheduler
+from loanbot.wa import make_wa_client
 from loanbot.webhook import router as webhook_router
 
 logging.basicConfig(
@@ -53,7 +54,7 @@ async def health() -> dict[str, object]:
     monitors can read the body."""
     settings = get_settings()
     db_ok = True
-    evo_ok = True
+    wa_ok = True
     try:
         with Session(engine) as session:
             session.execute(sql_text("SELECT 1")).one()
@@ -61,13 +62,19 @@ async def health() -> dict[str, object]:
         logger.warning("health: db probe failed: %s", exc)
         db_ok = False
     try:
-        async with EvolutionClient(settings, timeout=2.0) as client:
-            evo_ok = await client.is_connected()
+        async with make_wa_client(settings, timeout=5.0) as client:
+            wa_ok = await client.is_connected()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("health: evolution probe failed: %s", exc)
-        evo_ok = False
-    status = "ok" if (db_ok and evo_ok) else "degraded"
-    return {"status": status, "db": db_ok, "evolution": evo_ok, "version": __version__}
+        logger.warning("health: whatsapp probe failed: %s", exc)
+        wa_ok = False
+    status = "ok" if (db_ok and wa_ok) else "degraded"
+    return {
+        "status": status,
+        "db": db_ok,
+        "wa": wa_ok,
+        "provider": settings.whatsapp_provider,
+        "version": __version__,
+    }
 
 
 @app.post("/admin/run-reminders")
