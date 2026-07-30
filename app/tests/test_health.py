@@ -19,11 +19,12 @@ def test_health_all_ok() -> None:
     body = resp.json()
     assert body["status"] == "ok"
     assert body["db"] is True
-    assert body["evolution"] is True
+    assert body["wa"] is True
+    assert body["provider"] == "evolution"  # tests run with the legacy default
     assert "version" in body
 
 
-def test_health_evolution_down_returns_degraded() -> None:
+def test_health_wa_down_returns_degraded() -> None:
     with patch.object(EvolutionClient, "is_connected", new_callable=AsyncMock) as mock_state:
         mock_state.return_value = False
         with TestClient(app) as client:
@@ -32,4 +33,4 @@ def test_health_evolution_down_returns_degraded() -> None:
     body = resp.json()
     assert body["status"] == "degraded"
     assert body["db"] is True
-    assert body["evolution"] is False
+    assert body["wa"] is False

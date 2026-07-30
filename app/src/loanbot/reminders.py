@@ -6,8 +6,8 @@ Split into a *pure* planner and an *effectful* runner, mirroring the command eng
   honoring idempotency (no kind twice per day) and overdue spacing (every N days). No
   network, no writes — so it is fully unit-testable.
 - ``run_reminders`` performs the side effects: flips past-due loans to OVERDUE, sends each
-  planned message via Evolution (throttled), and writes a ReminderLog row only on success
-  so a failed send retries next run.
+  planned message via the configured WhatsApp provider (throttled), and writes a
+  ReminderLog row only on success so a failed send retries next run.
 
 Selection rules (relative to ``today``):
 - ``pre_due``  : due in exactly ``settings.pre_due_days`` days
@@ -28,8 +28,8 @@ from sqlmodel import Session
 from loanbot import crud
 from loanbot import messages_es_mx as M
 from loanbot.config import Settings
-from loanbot.evolution_client import EvolutionClient
 from loanbot.models import ReminderKind
+from loanbot.wa import make_wa_client
 
 logger = logging.getLogger("loanbot.reminders")
 
@@ -124,7 +124,7 @@ async def _run_reminders_locked(
     sent = 0
     failed = 0
     attempts = 0  # actual send attempts, for throttle spacing (skips don't count)
-    async with EvolutionClient(settings) as client:
+    async with make_wa_client(settings) as client:
         for p in planned:
             # Claim the audit row BEFORE sending. The (loan, kind, sent_on) unique
             # constraint means at most one run can claim a given reminder; if a
@@ -134,7 +134,7 @@ async def _run_reminders_locked(
             if not crud.record_reminder(session, p.loan_id, p.kind, today, p.text):
                 continue
             if attempts > 0:
-                await EvolutionClient.throttle_delay()  # space out bulk sends (anti-ban)
+                await client.throttle_delay()  # space out bulk sends
             attempts += 1
             if await client.send_text(p.customer_phone, p.text):
                 sent += 1

@@ -1,6 +1,7 @@
 # Full stack for the WhatsApp loan-reminder bot.
-# Milestone 2 brings up: postgres + redis + evolution-api.
-# The `app` (FastAPI) service is added in Milestone 3 once the webhook exists.
+# Default stack (Meta Cloud API provider): postgres + app.
+# The legacy unofficial engine (evolution-api + redis) is gated behind the
+# `evolution` profile:  docker compose --profile evolution up -d
 #
 # Secrets/config come from a local .env (copy from .env.example). Compose auto-loads
 # .env in this directory for ${VAR} substitution below.
@@ -35,6 +36,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: loanbot_redis
+    profiles: ["evolution"]   # only needed by the legacy evolution engine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
@@ -48,6 +50,9 @@ services:
   evolution-api:
     image: atendai/evolution-api:v2.2.3
     container_name: loanbot_evolution
+    # Legacy unofficial engine — start only with: docker compose --profile evolution up
+    # (pairing broken globally since Apr 2026; the default provider is now Meta).
+    profiles: ["evolution"]
     restart: unless-stopped
     depends_on:
       postgres:
