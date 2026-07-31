@@ -83,13 +83,19 @@ def _reply(
 
 
 def _register_loan(session: Session, settings: Settings, name: str, phone: str) -> None:
-    """Drive the full nuevo flow to completion, registering one active loan ($500)."""
+    """Drive the full nuevo flow to completion, registering one active loan ($500).
+
+    Uses 0% interest and a single payment so total == principal and every legacy
+    amount assertion ("$500 MXN") stays exact."""
     _reply(session, settings, "nuevo")
     _reply(session, settings, name)
     _reply(session, settings, phone)
     _reply(session, settings, "500")
+    _reply(session, settings, "0")      # sin interés
+    _reply(session, settings, "ok")     # un solo pago
     _reply(session, settings, FUTURE)   # -> confirm prompt
-    _reply(session, settings, "sí")     # -> created
+    out = _send(session, settings, "sí")  # -> created ack + instant reminder
+    assert len(out) == 2, f"expected ack + instant reminder, got: {out}"
 
 
 # --- gating ---
@@ -141,12 +147,27 @@ def test_nuevo_full_flow_stores_loan(session: Session, settings: Settings) -> No
     assert _reply(session, settings, "nuevo") == M.ASK_NAME
     assert _reply(session, settings, "Juan Pérez") == M.ASK_PHONE
     assert _reply(session, settings, CUST_A) == M.ASK_AMOUNT
-    assert _reply(session, settings, "1,500") == M.ASK_DUE  # commas tolerated
+    # commas tolerated in the amount
+    assert _reply(session, settings, "1,500") == M.ask_interest(
+        settings.default_interest_rate)
+    assert _reply(session, settings, "0") == M.ASK_INSTALLMENTS
+    assert _reply(session, settings, "ok") == M.ASK_DUE
     confirm = _reply(session, settings, FUTURE)
     assert "Juan Pérez" in confirm
     assert CUST_A_E164 in confirm
     assert "$1,500 MXN" in confirm
-    assert _reply(session, settings, "sí") == M.loan_created(settings.pre_due_days)
+
+    out = _send(session, settings, "sí")
+    assert len(out) == 2
+    ack, reminder = out
+    assert ack.to == ADMIN
+    assert ack.text == M.loan_created(settings.pre_due_days)
+    # Instant first contact: the customer is notified right away, via a template
+    # (they've never messaged the bot, so free-form would die outside the 24h window).
+    assert reminder.to == CUST_A_E164
+    assert reminder.template == settings.meta_template_pre_due
+    assert reminder.template_params is not None
+    assert "Juan Pérez" in reminder.template_params
 
     rows = crud.list_active_loans(session)
     assert len(rows) == 1
@@ -154,6 +175,7 @@ def test_nuevo_full_flow_stores_loan(session: Session, settings: Settings) -> No
     assert cust.name == "Juan Pérez"
     assert cust.phone_e164 == CUST_A_E164
     assert loan.principal == 1500.0
+    assert loan.interest_rate == 0.0
     assert loan.due_date == date(2099, 8, 15)
     assert loan.status == LoanStatus.ACTIVE
     assert crud.get_state(session, ADMIN) is None  # flow cleared after commit
@@ -191,17 +213,29 @@ def test_nuevo_bad_amount_reasks(session: Session, settings: Settings) -> None:
     assert _reply(session, settings, "infinity") == M.BAD_AMOUNT
     assert _reply(session, settings, "1e400") == M.BAD_AMOUNT   # overflows to inf
     assert _reply(session, settings, "nan") == M.BAD_AMOUNT
-    assert _reply(session, settings, "500") == M.ASK_DUE
+    assert _reply(session, settings, "500") == M.ask_interest(
+        settings.default_interest_rate)
 
 
-def test_nuevo_bad_and_past_date_reasks(session: Session, settings: Settings) -> None:
+def test_nuevo_bad_date_reasks_past_date_warns(
+    session: Session, settings: Settings
+) -> None:
     _reply(session, settings, "nuevo")
     _reply(session, settings, "Juan")
     _reply(session, settings, CUST_A)
     _reply(session, settings, "500")
+    _reply(session, settings, "0")
+    _reply(session, settings, "ok")
     assert _reply(session, settings, "mañana") == M.BAD_DATE
-    assert _reply(session, settings, "01/01/2020") == M.DATE_IN_PAST
-    assert "Juan" in _reply(session, settings, FUTURE)  # finally reaches confirm
+    # A past date is ACCEPTED (cartera vencida) but flagged in the confirm prompt.
+    confirm = _reply(session, settings, "01/01/2020")
+    assert "cartera vencida" in confirm
+    out = _send(session, settings, "sí")
+    assert len(out) == 2
+    assert out[0].text == M.LOAN_CREATED_OVERDUE
+    assert out[1].template == settings.meta_template_overdue  # collected as overdue
+    loan = session.get(Loan, 1)
+    assert loan is not None and loan.status == LoanStatus.OVERDUE
 
 
 def test_nuevo_decline_discards(session: Session, settings: Settings) -> None:
@@ -209,6 +243,8 @@ def test_nuevo_decline_discards(session: Session, settings: Settings) -> None:
     _reply(session, settings, "Juan")
     _reply(session, settings, CUST_A)
     _reply(session, settings, "500")
+    _reply(session, settings, "0")
+    _reply(session, settings, "ok")
     _reply(session, settings, FUTURE)
     assert _reply(session, settings, "no") == M.NOT_CONFIRMED
     assert crud.list_active_loans(session) == []
@@ -220,9 +256,12 @@ def test_confirm_requires_yes_or_no(session: Session, settings: Settings) -> Non
     _reply(session, settings, "Juan")
     _reply(session, settings, CUST_A)
     _reply(session, settings, "500")
+    _reply(session, settings, "0")
+    _reply(session, settings, "ok")
     _reply(session, settings, FUTURE)
     assert _reply(session, settings, "quizá") == M.ASK_YES_NO  # unrecognized -> re-ask
-    assert _reply(session, settings, "sí") == M.loan_created(settings.pre_due_days)
+    out = _send(session, settings, "sí")
+    assert out[0].text == M.loan_created(settings.pre_due_days)
 
 
 def test_salir_aborts_mid_flow(session: Session, settings: Settings) -> None:
@@ -287,6 +326,9 @@ def test_recordar_sends_to_customer_and_acks_admin(
     to_customer, to_admin = out
     assert to_customer.to == CUST_A_E164
     assert "Juan" in to_customer.text and "$500 MXN" in to_customer.text
+    # reminders carry the approved template so they deliver outside the 24h window
+    assert to_customer.template == settings.meta_template_pre_due
+    assert to_customer.template_params == ("Juan", "$500 MXN", "15/08/2099")
     assert to_admin.to == ADMIN
     assert to_admin.text == M.reminder_sent("Juan")
     assert crud.get_state(session, ADMIN) is None  # one-shot, no lingering state

@@ -27,9 +27,11 @@ from sqlmodel import Session
 
 from loanbot import crud
 from loanbot import messages_es_mx as M
+from loanbot.amortization import loan_next_payment
+from loanbot.commands import Outgoing
 from loanbot.config import Settings
 from loanbot.models import ReminderKind
-from loanbot.wa import make_wa_client
+from loanbot.wa import make_wa_client, send_outgoing
 
 logger = logging.getLogger("loanbot.reminders")
 
@@ -41,6 +43,11 @@ class PlannedReminder:
     customer_phone: str
     kind: ReminderKind
     text: str
+    # Approved-template name + body params so the send works outside the 24h window
+    # (Meta kills free-form re-engagement with error 131047). Non-Meta providers
+    # ignore these and send `text`.
+    template: str
+    template_params: tuple[str, ...]
 
 
 def today_in_tz(settings: Settings) -> date:
@@ -58,6 +65,14 @@ def _message_for(
     return M.reminder_overdue(name, amount, due)
 
 
+def _template_for(kind: ReminderKind, settings: Settings) -> str:
+    if kind is ReminderKind.PRE_DUE:
+        return settings.meta_template_pre_due
+    if kind is ReminderKind.DUE:
+        return settings.meta_template_due
+    return settings.meta_template_overdue
+
+
 def plan_reminders(
     session: Session, settings: Settings, today: date
 ) -> list[PlannedReminder]:
@@ -65,7 +80,13 @@ def plan_reminders(
     planned: list[PlannedReminder] = []
     for loan, cust in crud.list_active_loans(session):
         assert loan.id is not None
-        delta = (loan.due_date - today).days
+        # What they owe NEXT — the first cuota their approved payments haven't covered.
+        # Using loan.due_date here would chase a borrower who already paid cuota 1, and
+        # would never remind them about cuotas 2..N.
+        nxt = loan_next_payment(loan, crud.approved_paid_total(session, loan.id))
+        if nxt is None:
+            continue  # fully covered; the approval path marks it PAID
+        delta = (nxt.due - today).days
 
         kind: ReminderKind | None = None
         if delta == settings.pre_due_days:
@@ -93,7 +114,11 @@ def plan_reminders(
                 customer_name=cust.name,
                 customer_phone=cust.phone_e164,
                 kind=kind,
-                text=_message_for(kind, cust.name, loan.principal, loan.due_date, today),
+                text=_message_for(kind, cust.name, nxt.amount, nxt.due, today),
+                template=_template_for(kind, settings),
+                template_params=(
+                    cust.name, M.fmt_money(nxt.amount), M.fmt_date(nxt.due)
+                ),
             )
         )
     return planned
@@ -136,7 +161,11 @@ async def _run_reminders_locked(
             if attempts > 0:
                 await client.throttle_delay()  # space out bulk sends
             attempts += 1
-            if await client.send_text(p.customer_phone, p.text):
+            out = Outgoing(
+                to=p.customer_phone, text=p.text,
+                template=p.template, template_params=p.template_params,
+            )
+            if await send_outgoing(client, out):
                 sent += 1
             else:
                 # Send failed: release the claim so the next run retries it.
