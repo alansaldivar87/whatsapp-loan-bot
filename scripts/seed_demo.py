@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Datos de demostración en la base de producción, sembrables y borrables.
+"""Datos de prueba en la base de producción, sembrables y borrables.
 
-    python scripts/seed_demo.py sembrar   # crea 5 clientes de demo + su cartera
-    python scripts/seed_demo.py estado    # qué hay sembrado ahora mismo
-    python scripts/seed_demo.py limpiar   # borra TODO lo sembrado (y solo eso)
+    python scripts/seed_demo.py sembrar     # 5 clientes de demo + su cartera
+    python scripts/seed_demo.py yo          # te da de alta a TI como deudor
+    python scripts/seed_demo.py estado      # qué hay sembrado ahora mismo
+    python scripts/seed_demo.py limpiar     # borra la demo (y solo la demo)
+    python scripts/seed_demo.py limpiar-yo  # te da de baja como deudor
 
-No hace falta un ambiente aparte: los datos viven en la misma base, marcados con
-``customer.notes = 'SEED_DEMO'``. La app nunca escribe ese campo, así que
-``limpiar`` no puede tocar un cliente real ni por accidente.
+No hace falta un ambiente aparte: los datos viven en la misma base, marcados en
+``notes`` (``SEED_DEMO`` para la demo, ``PRUEBA_ADMIN`` para tu alta). La app
+nunca escribe ese campo, y el borrado filtra los préstamos por la marca del
+propio préstamo, así que no puede tocar un préstamo real ni por accidente.
 
-Los teléfonos de demo usan el rango ficticio +1 (555) 555-01XX, reservado por el
-NANP y nunca asignado a una persona: aunque el escaneo diario intente
-escribirles, Meta rechaza el envío y nadie recibe nada.
+Los teléfonos de la demo usan el rango ficticio +1 (555) 555-01XX, reservado por
+el NANP y nunca asignado a una persona: aunque el escaneo diario intente
+escribirles, Meta rechaza el envío y nadie recibe nada. ``yo`` es la excepción a
+propósito: usa el teléfono real de ``ADMIN_PHONES``, que ya recibe mensajes del
+bot.
 
 Solo stdlib, igual que ``vm_ops.py`` (de donde reusa la plomería SSH): la lógica
 que toca la base viaja en ``seed_payload.py``, que se copia al contenedor del
@@ -91,10 +96,26 @@ def cmd_accion(args: argparse.Namespace) -> int:
               "python scripts/seed_demo.py limpiar")
         if not confirmar("¿Continuar?"):
             return 1
+    if args.accion == "yo" and not args.si:
+        print("Voy a ESCRIBIR en la base de producción: el primer número de "
+              "ADMIN_PHONES queda dado de alta como CLIENTE, con un préstamo "
+              "activo de $3,000 en 3 cuotas quincenales.")
+        print("Es un teléfono REAL (el tuyo): el bot podrá escribirle recordatorios.")
+        print("Queda marcado como PRUEBA_ADMIN y se borra con: "
+              "python scripts/seed_demo.py limpiar-yo")
+        if not confirmar("¿Continuar?"):
+            return 1
     if args.accion == "limpiar" and not args.si:
         print("Voy a BORRAR de producción todo lo marcado SEED_DEMO "
               "(clientes de demo, sus préstamos, pagos, convenios y recordatorios).")
         print("Los datos reales no se tocan: el borrado filtra por esa marca.")
+        if not confirmar("¿Continuar?"):
+            return 1
+    if args.accion == "limpiar-yo" and not args.si:
+        print("Voy a BORRAR de producción tu alta como deudor (marca PRUEBA_ADMIN): "
+              "el préstamo de prueba, sus pagos/convenios/recordatorios y el cliente.")
+        print("Si ese cliente tuviera además un préstamo NO marcado (real), el "
+              "cliente se conserva y solo se borra lo de prueba.")
         if not confirmar("¿Continuar?"):
             return 1
 
@@ -109,6 +130,12 @@ def cmd_accion(args: argparse.Namespace) -> int:
               "el escaneo de las 9:00 intentará escribirle cada pocos días.")
         print("    Van a números ficticios (Meta los rechaza, nadie los recibe), "
               "pero ensucian el conteo de 'failed'. Borra la demo cuando termines.")
+    if codigo == 0 and args.accion == "yo":
+        print("\n[!] Probar recordatorios contigo mismo da una señal falsa de salud: "
+              "tu ventana de 24 h siempre está abierta, así que el texto libre te "
+              "llega aunque a un cliente real lo mate el error 131047.")
+        print("    Y si confirmas un pago o un convenio en modo cliente, el bot le "
+              "escribe DE VERDAD al super admin y solo él puede resolverlo.")
     return codigo
 
 
@@ -117,8 +144,9 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="Sembrar/borrar datos de demostración en la base de producción.")
-    parser.add_argument("accion", choices=["sembrar", "estado", "limpiar"])
+        description="Sembrar/borrar datos de prueba en la base de producción.")
+    parser.add_argument("accion",
+                        choices=["sembrar", "yo", "estado", "limpiar", "limpiar-yo"])
     parser.add_argument("--vm", default=VM_IP, help="ip o usuario@ip de la VM")
     parser.add_argument("--llave", default=str(LLAVE_DEFAULT), type=pathlib.Path,
                         help="llave privada SSH")
