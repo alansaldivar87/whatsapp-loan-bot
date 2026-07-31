@@ -7,10 +7,15 @@ POST a full admin conversation to ``/webhook`` — exactly the Meta Cloud API
 webhook shape the real number will send — then read the bot's replies back from
 the console provider's transcript file and print them as a chat.
 
+Every webhook POST is signed with ``META_APP_SECRET`` from ``.env`` (when set), the
+same ``X-Hub-Signature-256`` the real Meta sends — otherwise the app rejects it.
+
 No WhatsApp connection, no token, no chip, no internet needed. The point is to
-*see the bot work*: the guided "nuevo" flow, ``lista``, ``pagado`` with
-confirmation, a manual ``recordar``, the daily reminder engine, its idempotency
-(a second run sends nothing), and the polite rejection of a non-admin number.
+*see the bot work*: the guided "nuevo" flow (interest rate, number of
+installments, frequency), the ``tabla`` payment schedule, ``lista``, ``pagado``
+with confirmation, a manual ``recordar``, the daily reminder engine, its
+idempotency (a second run sends nothing), and the polite rejection of a
+non-admin number.
 
 Usage (with the app already running on the demo port):
 
@@ -21,6 +26,8 @@ Usage (with the app already running on the demo port):
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import json
 import pathlib
 import sys
@@ -55,10 +62,20 @@ def read_env(path: pathlib.Path) -> dict[str, str]:
     return values
 
 
-def post(url: str, payload: dict[str, object], headers: dict[str, str]) -> dict[str, object]:
+def post(
+    url: str,
+    payload: dict[str, object],
+    headers: dict[str, str],
+    secret: str = "",
+) -> dict[str, object]:
     data = json.dumps(payload).encode()
     request = urllib.request.Request(url, data=data, method="POST")
     request.add_header("Content-Type", "application/json")
+    if secret:
+        # The webhook validates X-Hub-Signature-256 whenever META_APP_SECRET is set,
+        # even on the console provider. Sign exactly the bytes we send, like Meta does.
+        digest = hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+        request.add_header("X-Hub-Signature-256", f"sha256={digest}")
     for key, value in headers.items():
         request.add_header(key, value)
     try:
@@ -165,6 +182,8 @@ def main() -> int:
 
     env = read_env(ENV_PATH)
     admin_token = env.get("ADMIN_TOKEN", "")
+    # Empty unless the operator set it: then the webhook demands a valid signature.
+    app_secret = env.get("META_APP_SECRET", "")
     admins = [p.strip() for p in env.get("ADMIN_PHONES", "").split(",") if p.strip()]
     admin_digits = "".join(ch for ch in (admins[0] if admins else "+16026863712") if ch.isdigit())
 
@@ -193,16 +212,25 @@ def main() -> int:
 
     conversation = [
         "menú",
+        # --- Préstamo #1: a plazos y con el interés de siempre ---
         "nuevo",
         "María de los Ángeles",
         "8112345678",
         "3500",
-        due_pre,            # vence en 3 días -> dispara recordatorio previo
+        "ok",               # tasa: acepta el DEFAULT_INTEREST_RATE (10%)
+        "4",                # cuatro abonos...
+        "quincenal",        # ...cada quince días
+        due_pre,            # primer pago en 3 días -> dispara recordatorio previo
         "sí",               # confirmar y registrar el préstamo #1
+        "tabla",
+        "1",                # tabulador: las 4 cuotas del préstamo de María
+        # --- Préstamo #2: pago único y sin interés ---
         "nuevo",
         "Carlos Ramírez",
         "8187654321",
         "1200",
+        "0",                # sin interés
+        "ok",               # un solo pago (no pregunta frecuencia)
         due_today,          # vence hoy
         "sí",               # confirmar y registrar el préstamo #2
         "lista",
@@ -215,7 +243,7 @@ def main() -> int:
 
     for text in conversation:
         print(f"\n  👤 admin → «{text}»")
-        result = post(webhook_url, meta_inbound(admin_digits, text, "Alan"), {})
+        result = post(webhook_url, meta_inbound(admin_digits, text, "Alan"), {}, app_secret)
         if "_http_error" in result:
             print(f"     [X] webhook respondió {result['_http_error']}: {result.get('_body')}")
         _print_replies(transcript)
@@ -239,7 +267,7 @@ def main() -> int:
     print("  🔒 Un número desconocido escribe al bot")
     print("-" * 66)
     print(f"\n  📵 desconocido (+{STRANGER}) → «hola, ¿quién eres?»")
-    post(webhook_url, meta_inbound(STRANGER, "hola, ¿quién eres?", "Desconocido"), {})
+    post(webhook_url, meta_inbound(STRANGER, "hola, ¿quién eres?", "Desconocido"), {}, app_secret)
     _print_replies(transcript)
 
     print("\n" + "=" * 66)
