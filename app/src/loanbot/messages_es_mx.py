@@ -178,7 +178,7 @@ ASK_REF_TABLA = "¿De cuál préstamo quieres la tabla? Escribe el número o el 
 def not_found(ref: str) -> str:
     return (
         f"No encontré ningún préstamo activo que coincida con «{ref}». "
-        "Escribe *lista* para verlos."
+        "Escribe *lista* para verlos, o *salir* para cancelar."
     )
 
 
@@ -250,6 +250,13 @@ def interest_done(name: str, new_rate: float, new_total: float) -> str:
     return (
         f"✅ Listo: el préstamo de *{name}* quedó al {new_rate:g}%. "
         f"Total a pagar: {fmt_money(new_total)}."
+    )
+
+
+def interest_paid_off(name: str) -> str:
+    return (
+        f"Con la nueva tasa, *{name}* ya cubrió todo lo que debía: "
+        "marqué el préstamo como *liquidado*."
     )
 
 
@@ -497,6 +504,31 @@ ARRANGEMENT_REJECTED_CLIENT = (
     "😕 Tu propuesta de arreglo no fue autorizada por ahora. "
     "Responde por aquí si quieres proponer otra fecha."
 )
+
+
+# --- Parámetros de la plantilla `actualizacion_cuenta` ---
+# El cuerpo aprobado es:
+#   "Hola {{1}} 👋 Actualización de tu préstamo: {{2}} Tu saldo actual es de {{3}}.
+#    Responde *saldo* para ver el detalle."
+# {{2}} es una frase corta, sin saltos de línea ni asteriscos: Meta rechaza los
+# parámetros con formato o con más de 4 espacios seguidos.
+def update_param_payment_approved(amount: float) -> str:
+    return f"confirmamos tu pago de {fmt_money(amount)}."
+
+
+def update_param_payment_paid_off(amount: float) -> str:
+    return f"confirmamos tu pago de {fmt_money(amount)} y tu préstamo quedó liquidado."
+
+
+def update_param_payment_rejected(amount: float) -> str:
+    return f"no pudimos confirmar tu pago de {fmt_money(amount)}."
+
+
+def update_param_arrangement_approved(proposed: date) -> str:
+    return f"tu arreglo fue autorizado y tu pago ahora vence el {fmt_date(proposed)}."
+
+
+UPDATE_PARAM_ARRANGEMENT_REJECTED = "tu propuesta de arreglo no fue autorizada por ahora."
 
 
 def client_pick_loan(lines: list[str]) -> str:

@@ -24,10 +24,20 @@ logger = logging.getLogger("loanbot.migrations")
 
 # (table, column, DDL type + default). VARCHAR/FLOAT/INTEGER are understood by both
 # SQLite and Postgres; keep it that way.
+#
+# The frequency default is the enum MEMBER NAME ('UNICO'), not its value ('unico'):
+# SQLAlchemy's Enum type persists and reads back names, so backfilling lowercase makes
+# every later ORM read of that row raise LookupError.
 _ADDITIVE_COLUMNS: list[tuple[str, str, str]] = [
     ("loan", "interest_rate", "FLOAT NOT NULL DEFAULT 0"),
     ("loan", "installments", "INTEGER NOT NULL DEFAULT 1"),
-    ("loan", "frequency", "VARCHAR NOT NULL DEFAULT 'unico'"),
+    ("loan", "frequency", "VARCHAR NOT NULL DEFAULT 'UNICO'"),
+]
+
+# Idempotent data repairs, applied after the columns exist. (table, SQL).
+_FIXUPS: list[tuple[str, str]] = [
+    # Repairs rows written by an earlier build that backfilled the enum *value*.
+    ("loan", "UPDATE loan SET frequency = UPPER(frequency) WHERE frequency <> UPPER(frequency)"),
 ]
 
 
@@ -49,3 +59,11 @@ def run_migrations(engine: Engine) -> None:
         applied += 1
     if applied:
         logger.info("migrations applied: %d column(s)", applied)
+
+    for table, sql in _FIXUPS:
+        if table not in tables:
+            continue
+        with engine.begin() as conn:
+            result = conn.execute(text(sql))
+        if result.rowcount:
+            logger.info("migration fixup on %s: %d row(s)", table, result.rowcount)

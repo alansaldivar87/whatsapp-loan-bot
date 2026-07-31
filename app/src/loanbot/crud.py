@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
+from loanbot.amortization import loan_next_payment
 from loanbot.models import (
     ApprovalStatus,
     Arrangement,
@@ -324,19 +325,29 @@ def delete_reminder(
 
 
 def flip_overdue(session: Session, today: date) -> int:
-    """Move past-due ACTIVE loans to OVERDUE so status reflects reality. Returns count."""
-    rows = session.exec(
+    """Move past-due ACTIVE loans to OVERDUE so status reflects reality. Returns count.
+
+    "Past due" means the first cuota their approved payments haven't covered is in the
+    past — a borrower who paid cuota 1 on time is up to date, not overdue, even though
+    ``loan.due_date`` (the *first* cuota's date) is already behind us."""
+    candidates = session.exec(
         select(Loan).where(
             Loan.status == LoanStatus.ACTIVE,
             Loan.due_date < today,
         )
     ).all()
-    for loan in rows:
+    flipped = 0
+    for loan in candidates:
+        assert loan.id is not None
+        nxt = loan_next_payment(loan, approved_paid_total(session, loan.id))
+        if nxt is None or nxt.due >= today:
+            continue
         loan.status = LoanStatus.OVERDUE
         session.add(loan)
-    if rows:
+        flipped += 1
+    if flipped:
         session.commit()
-    return len(rows)
+    return flipped
 
 
 # --- Conversation state (guided flows) ---

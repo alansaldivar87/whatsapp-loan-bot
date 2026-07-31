@@ -5,15 +5,17 @@ Las plantillas de utilidad aprobadas son las que permiten mandar recordatorios
 *al instante* a un cliente que nunca ha escrito al bot: fuera de la ventana de
 24 horas Meta solo entrega plantillas (error 131047 si intentas texto libre).
 
-El bot usa tres plantillas, una por tipo de recordatorio:
+El bot usa cuatro plantillas:
 
-- ``recordatorio_previo``  : el pago vence pronto
-- ``recordatorio_hoy``     : el pago vence hoy
-- ``recordatorio_vencido`` : el pago ya venció
+- ``recordatorio_previo``   : el pago vence pronto
+- ``recordatorio_hoy``      : el pago vence hoy
+- ``recordatorio_vencido``  : el pago ya venció
+- ``actualizacion_cuenta``  : el super admin aprobó/rechazó un pago o un arreglo
+  (puede pasar más de un día entre la solicitud del cliente y la decisión)
 
 Uso (lee credenciales de .env, nunca imprime el token):
 
-    python scripts/meta_templates.py create   # crea las tres (idempotente)
+    python scripts/meta_templates.py create   # crea las que falten (idempotente)
     python scripts/meta_templates.py list     # nombres + estado de aprobación
     python scripts/meta_templates.py delete NOMBRE
 
@@ -51,6 +53,12 @@ TEMPLATES: list[tuple[str, str, list[str]]] = [
         "Hola {{1}} 👋 Tu pago de {{2}} venció el {{3}} y sigue pendiente. "
         "Responde a este mensaje para ponerte al corriente o hacer un arreglo. ¡Gracias!",
         ["Juan Pérez", "$550 MXN", "28/07/2026"],
+    ),
+    (
+        "actualizacion_cuenta",
+        "Hola {{1}} 👋 Actualización de tu préstamo: {{2}} Tu saldo actual es de {{3}}. "
+        "Responde a este mensaje si tienes alguna duda.",
+        ["Juan Pérez", "confirmamos tu pago de $275 MXN.", "$275 MXN"],
     ),
 ]
 

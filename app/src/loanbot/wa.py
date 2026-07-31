@@ -11,6 +11,7 @@ client this factory returns; both expose the same surface (async context manager
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from loanbot.config import Settings
@@ -20,6 +21,8 @@ from loanbot.meta_client import MetaClient
 
 if TYPE_CHECKING:
     from loanbot.commands import Outgoing
+
+logger = logging.getLogger("loanbot.wa")
 
 WhatsAppClient = EvolutionClient | MetaClient | ConsoleClient
 
@@ -38,9 +41,17 @@ async def send_outgoing(client: WhatsAppClient, out: Outgoing) -> bool:
     Messages that must reach customers outside the 24h service window (reminders,
     first contact) carry a pre-approved template name + params; providers that
     support templates (Meta, console) send that, everything else falls back to the
-    free-form text — Evolution has no window restriction, so text is equivalent."""
+    free-form text — Evolution has no window restriction, so text is equivalent.
+
+    If the template send fails (not approved yet, paused by Meta, bad params) we still
+    try the free-form text: when the customer wrote to us recently the window is open
+    and the message gets through, which beats staying silent."""
     if out.template and hasattr(client, "send_template"):
-        return await client.send_template(
+        if await client.send_template(
             out.to, out.template, list(out.template_params or ())
+        ):
+            return True
+        logger.warning(
+            "template %r to %s failed; falling back to free-form text", out.template, out.to
         )
     return await client.send_text(out.to, out.text)

@@ -29,7 +29,15 @@ from sqlmodel import Session
 
 from loanbot import crud
 from loanbot import messages_es_mx as M
-from loanbot.amortization import loan_schedule, loan_total, render_table, schedule, total_with_interest
+from loanbot.amortization import (
+    NextPayment,
+    loan_next_payment,
+    loan_schedule,
+    loan_total,
+    render_table,
+    schedule,
+    total_with_interest,
+)
 from loanbot.config import Settings
 from loanbot.models import (
     ApprovalStatus,
@@ -200,23 +208,38 @@ def _reminder_text(settings: Settings, amount: float, due: date, name: str) -> s
     return M.reminder_pre_due(name, amount, due, (due - today).days)
 
 
-def _next_cuota_amount(loan: Loan) -> float:
-    """What the customer must pay on the (next) due date: the first cuota of the
-    schedule — which equals the interest-inclusive total for single-payment loans."""
-    return loan_schedule(loan)[0].amount
+def _next_payment(session: Session, loan: Loan) -> NextPayment:
+    """The cuota the customer actually owes next: the first one their approved payments
+    haven't covered. For a single-payment loan that's the whole (interest-inclusive)
+    total minus whatever they've already paid.
+
+    Everything the customer sees — due date, amount, overdue banner, reminders — hangs
+    off this, so paying a cuota really does move them forward. The fallback (all cuotas
+    covered but the loan still open) can only happen transiently; it keeps the loan's own
+    date so nothing downstream has to handle None.
+    """
+    assert loan.id is not None
+    paid = crud.approved_paid_total(session, loan.id)
+    nxt = loan_next_payment(loan, paid)
+    if nxt is not None:
+        return nxt
+    rows = loan_schedule(loan)
+    return NextPayment(number=rows[-1].number, due=rows[-1].due, amount=0.0)
 
 
-def _reminder_outgoing(settings: Settings, loan: Loan, cust: Customer) -> Outgoing:
+def _reminder_outgoing(
+    session: Session, settings: Settings, loan: Loan, cust: Customer
+) -> Outgoing:
     """A customer-bound reminder that works even if the customer never wrote to us:
     carries the approved-template name + params for Meta, and the equivalent free-form
     text as the body/fallback for other providers."""
-    amount = _next_cuota_amount(loan)
+    nxt = _next_payment(session, loan)
     today = _today(settings)
     return Outgoing(
         to=cust.phone_e164,
-        text=_reminder_text(settings, amount, loan.due_date, cust.name),
-        template=_reminder_template(settings, loan.due_date, today),
-        template_params=(cust.name, M.fmt_money(amount), M.fmt_date(loan.due_date)),
+        text=_reminder_text(settings, nxt.amount, nxt.due, cust.name),
+        template=_reminder_template(settings, nxt.due, today),
+        template_params=(cust.name, M.fmt_money(nxt.amount), M.fmt_date(nxt.due)),
     )
 
 
@@ -351,7 +374,7 @@ def _resolve_ref(
     if flow == "recordar":
         crud.clear_state(session, sender)
         return [
-            _reminder_outgoing(settings, loan, cust),
+            _reminder_outgoing(session, settings, loan, cust),
             Outgoing(sender, M.reminder_sent(cust.name)),
         ]
 
@@ -449,20 +472,29 @@ def _decide_payment(
         return [
             Outgoing(sender, M.payment_decided_admin(
                 payment_id, cust.name, approved=False, balance=0.0, paid_off=False)),
-            Outgoing(cust.phone_e164, M.payment_rejected_client(payment.amount)),
+            _client_update(settings, cust, M.payment_rejected_client(payment.amount),
+                           M.update_param_payment_rejected(payment.amount),
+                           _loan_balance(session, loan)),
         ]
 
-    balance = round(loan_total(loan) - crud.approved_paid_total(session, loan.id), 2)
+    balance = _loan_balance(session, loan)
     paid_off = balance <= 0.005
     if paid_off:
         crud.set_loan_status(session, loan.id, LoanStatus.PAID)
         client_text = M.payment_paid_off_client(payment.amount)
+        param = M.update_param_payment_paid_off(payment.amount)
     else:
+        # Paying a cuota moves the borrower to the next one: if that date hasn't
+        # arrived, they're current again and the loan must stop being OVERDUE.
+        if (loan.status is LoanStatus.OVERDUE
+                and _next_payment(session, loan).due >= _today(settings)):
+            crud.set_loan_status(session, loan.id, LoanStatus.ACTIVE)
         client_text = M.payment_approved_client(payment.amount, balance)
+        param = M.update_param_payment_approved(payment.amount)
     return [
         Outgoing(sender, M.payment_decided_admin(
             payment_id, cust.name, approved=True, balance=balance, paid_off=paid_off)),
-        Outgoing(cust.phone_e164, client_text),
+        _client_update(settings, cust, client_text, param, balance),
     ]
 
 
@@ -488,13 +520,29 @@ def _decide_arrangement(
         )
         crud.update_loan_terms(session, loan.id, due_date=proposed, status=new_status)
         client_text = M.arrangement_approved_client(proposed)
+        param = M.update_param_arrangement_approved(proposed)
     else:
         client_text = M.ARRANGEMENT_REJECTED_CLIENT
+        param = M.UPDATE_PARAM_ARRANGEMENT_REJECTED
     return [
         Outgoing(sender, M.arrangement_decided_admin(
             arrangement_id, cust.name, status is ApprovalStatus.APPROVED, proposed)),
-        Outgoing(cust.phone_e164, client_text),
+        _client_update(settings, cust, client_text, param, _loan_balance(session, loan)),
     ]
+
+
+def _client_update(
+    settings: Settings, cust: Customer, text: str, param: str, balance: float
+) -> Outgoing:
+    """A decision notice bound for the client. Hours (or days) can pass between the
+    client's request and the admin's ruling, so this may well land outside the 24h
+    window — it goes as a template, with the richer free-form text as fallback."""
+    return Outgoing(
+        to=cust.phone_e164,
+        text=text,
+        template=settings.meta_template_update,
+        template_params=(cust.name, param, M.fmt_money(balance)),
+    )
 
 
 # --- continuing an active admin flow ---
@@ -506,6 +554,14 @@ def _continue_flow(
         return _flow_nuevo(session, settings, sender, state.step, draft, text)
     if state.flow in {"pagado", "cancelar", "recordar", "tabla"}:
         if state.step == "ref":
+            # The bot's own "no encontré... escribe *lista*" advice used to be swallowed
+            # as another reference and fail forever. Navigation words win over refs.
+            nav = _norm(text)
+            if nav == "lista":
+                return _render_list(session, settings, sender)
+            if nav in {"menu", "ayuda"}:
+                crud.clear_state(session, sender)
+                return _reply(sender, M.MENU)
             return _resolve_ref(session, settings, sender, state.flow, text)
         if state.step == "confirm":
             return _confirm_action(session, settings, sender, state.flow, draft, text)
@@ -633,7 +689,7 @@ def _flow_nuevo(
         # template (they've never written to us, so free-form would die with 131047).
         return [
             Outgoing(sender, ack),
-            _reminder_outgoing(settings, loan, customer),
+            _reminder_outgoing(session, settings, loan, customer),
         ]
 
     crud.clear_state(session, sender)
@@ -678,7 +734,14 @@ def _confirm_interes(
     crud.clear_state(session, sender)
     if loan is None:
         return _reply(sender, M.not_found(f"#{loan_id}"))
-    return _reply(sender, M.interest_done(name, rate, loan_total(loan)))
+    done = M.interest_done(name, rate, loan_total(loan))
+    # Lowering the rate can drop the total below what's already been paid: settle the
+    # loan here, or it would keep being chased for a debt that no longer exists.
+    if loan.status in {LoanStatus.ACTIVE, LoanStatus.OVERDUE} \
+            and _loan_balance(session, loan) <= 0.005:
+        crud.set_loan_status(session, loan_id, LoanStatus.PAID)
+        return _reply(sender, f"{done}\n\n{M.interest_paid_off(name)}")
+    return _reply(sender, done)
 
 
 # =============================== CLIENT ENGINE ===============================
@@ -724,14 +787,16 @@ def _client_engine(
     loan = loans[0]
     assert loan.id is not None
     balance = _loan_balance(session, loan)
+    nxt = _next_payment(session, loan)
     return _reply(sender, M.client_menu(
-        customer.name, balance, loan.due_date,
-        loan.due_date < _today(settings)))
+        customer.name, balance, nxt.due, nxt.due < _today(settings)))
 
 
 def _loan_balance(session: Session, loan: Loan) -> float:
+    """What's still owed, never below zero: renegotiating the rate downwards can leave
+    approved payments above the new total, and nobody should be shown a negative debt."""
     assert loan.id is not None
-    return round(loan_total(loan) - crud.approved_paid_total(session, loan.id), 2)
+    return max(0.0, round(loan_total(loan) - crud.approved_paid_total(session, loan.id), 2))
 
 
 def _client_dispatch(
@@ -762,14 +827,15 @@ def _client_run(
             p.amount for p, pl, _ in crud.pending_payments(session) if pl.id == loan.id
         ), 2)
         _client_idle(session, sender, flow)
+        nxt = _next_payment(session, loan)
         return _reply(sender, M.client_saldo(
             name=customer.name,
             total=loan_total(loan),
             paid=crud.approved_paid_total(session, loan.id),
             balance=_loan_balance(session, loan),
             pending_amount=pending_amount,
-            due=loan.due_date,
-            overdue=loan.due_date < today,
+            due=nxt.due,
+            overdue=nxt.due < today,
         ))
 
     if action == "tabla":
@@ -795,7 +861,8 @@ def _client_continue(
     step = state.step
 
     if step == "pick":
-        loan_ids = [int(x) for x in draft.get("loan_ids", [])]  # type: ignore[union-attr]
+        raw_ids = draft.get("loan_ids", [])  # JSON round-trip: type it defensively
+        loan_ids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) else []
         choice = text.strip().rstrip(")")
         if not choice.isdigit() or not (1 <= int(choice) <= len(loan_ids)):
             lines = [
