@@ -14,6 +14,9 @@ __pycache__/
 *.db
 *.sqlite3
 
+# Console-provider demo transcript (scripts/demo_conversation.py)
+demo_outbox.jsonl
+
 # Evolution / docker local data
 evolution_instances/
 postgres_data/

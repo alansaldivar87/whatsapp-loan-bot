@@ -1,16 +1,26 @@
-"""The admin command engine — a guided-flow state machine.
+"""The conversation engine — a guided-flow state machine for admins AND clients.
 
 `handle_message` is a pure function: given a DB session, settings, and an inbound message,
 it returns the list of replies to send. All WhatsApp I/O happens at the caller (webhook),
 which makes every flow unit-testable without a real connection.
 
-Guard-rails live here: admin whitelist, per-field validation, confirm-before-commit, and
-an always-available *salir* to abort.
+Routing:
+- Admins (ADMIN_PHONES + SUPER_ADMIN_PHONES) get the operator menu: nuevo, lista, tabla,
+  recordar, pagado, interes, pendientes, aprobar/rechazar, cancelar, probar.
+- A sender whose number matches a registered customer gets the client menu: saldo, tabla,
+  pagué (report a payment), arreglo (propose a new date). Client requests are queued as
+  PENDING and only take effect after a super admin approves them — the client NEVER
+  changes the books directly.
+- Anyone else gets a polite brush-off.
+
+Guard-rails: per-field validation, confirm-before-commit, always-available *salir*,
+approval restricted to super admins, and idempotent decide (a double "aprobar p3" no-ops).
 """
 
 from __future__ import annotations
 
 import math
+import unicodedata
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -19,20 +29,33 @@ from sqlmodel import Session
 
 from loanbot import crud
 from loanbot import messages_es_mx as M
+from loanbot.amortization import loan_schedule, loan_total, render_table, schedule, total_with_interest
 from loanbot.config import Settings
-from loanbot.models import ConvState, LoanStatus
+from loanbot.models import (
+    ApprovalStatus,
+    ConvState,
+    Customer,
+    Loan,
+    LoanStatus,
+    PaymentFrequency,
+)
 from loanbot.phones import to_e164
 from loanbot.schema import InboundMessage
 
 
 @dataclass(frozen=True)
 class Outgoing:
-    to: str   # E.164
-    text: str
+    to: str    # E.164
+    text: str  # free-form body; ALSO the fallback when a template can't be used
+    # When set and the provider supports templates (Meta), the send goes out as this
+    # pre-approved template instead of free-form text — that's what lets the bot open
+    # the conversation outside the 24h window (first contact, reminders).
+    template: str | None = None
+    template_params: tuple[str, ...] | None = None
 
 
 # A half-finished flow older than this is abandoned, not in progress: discard it so the
-# admin's next message starts fresh instead of being swallowed as e.g. a customer name.
+# sender's next message starts fresh instead of being swallowed as e.g. a customer name.
 FLOW_TTL = timedelta(hours=12)
 
 
@@ -45,6 +68,13 @@ def _state_is_stale(state: ConvState, now: datetime) -> bool:
 
 
 # --- small parsers ---
+def _norm(text: str) -> str:
+    """Accent-stripped, casefolded text so 'Pagué', 'pague' and 'PAGUE' all match."""
+    decomposed = unicodedata.normalize("NFD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return stripped.strip().casefold()
+
+
 def _today(settings: Settings) -> date:
     return datetime.now(ZoneInfo(settings.timezone)).date()
 
@@ -57,8 +87,25 @@ def _canon_phone(raw: str, region: str) -> str:
 
 def _is_admin(phone_e164: str, settings: Settings) -> bool:
     region = settings.default_country
-    allowed = {_canon_phone(p, region) for p in settings.admin_phones}
+    allowed = {
+        _canon_phone(p, region)
+        for p in [*settings.admin_phones, *settings.super_admin_phones]
+    }
     return _canon_phone(phone_e164, region) in allowed
+
+
+def _is_super_admin(phone_e164: str, settings: Settings) -> bool:
+    """Super admins approve client requests. If SUPER_ADMIN_PHONES is unset, every
+    admin is a super admin (single-operator setups shouldn't need two env vars)."""
+    region = settings.default_country
+    pool = settings.super_admin_phones or settings.admin_phones
+    return _canon_phone(phone_e164, region) in {_canon_phone(p, region) for p in pool}
+
+
+def _super_admin_targets(settings: Settings) -> list[str]:
+    region = settings.default_country
+    pool = settings.super_admin_phones or settings.admin_phones
+    return [_canon_phone(p, region) for p in pool]
 
 
 def _parse_amount(text: str) -> float | None:
@@ -75,6 +122,44 @@ def _parse_amount(text: str) -> float | None:
     return value
 
 
+def _parse_rate(text: str) -> float | None:
+    cleaned = text.replace("%", "").replace(",", ".").strip()
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0 or value > 100:
+        return None
+    return value
+
+
+def _parse_installments(text: str) -> int | None:
+    cleaned = text.strip()
+    if not cleaned.isdigit():
+        return None
+    value = int(cleaned)
+    if value < 1 or value > 120:
+        return None
+    return value
+
+
+_FREQ_WORDS = {
+    "semanal": PaymentFrequency.SEMANAL,
+    "semana": PaymentFrequency.SEMANAL,
+    "cada semana": PaymentFrequency.SEMANAL,
+    "quincenal": PaymentFrequency.QUINCENAL,
+    "quincena": PaymentFrequency.QUINCENAL,
+    "cada quincena": PaymentFrequency.QUINCENAL,
+    "mensual": PaymentFrequency.MENSUAL,
+    "mes": PaymentFrequency.MENSUAL,
+    "cada mes": PaymentFrequency.MENSUAL,
+}
+
+
+def _parse_frequency(text: str) -> PaymentFrequency | None:
+    return _FREQ_WORDS.get(_norm(text))
+
+
 def _parse_due_date(text: str) -> date | None:
     for fmt in ("%d/%m/%Y", "%d-%m-%Y"):
         try:
@@ -85,8 +170,8 @@ def _parse_due_date(text: str) -> date | None:
 
 
 def _parse_yes_no(text: str) -> bool | None:
-    low = text.strip().casefold()
-    if low in {"sí", "si", "s", "yes", "y", "claro", "ok", "va", "sale"}:
+    low = _norm(text)
+    if low in {"si", "s", "yes", "y", "claro", "ok", "va", "sale"}:
         return True
     if low in {"no", "n", "nel", "nop"}:
         return False
@@ -95,6 +180,44 @@ def _parse_yes_no(text: str) -> bool | None:
 
 def _reply(to: str, text: str) -> list[Outgoing]:
     return [Outgoing(to, text)]
+
+
+# --- reminders as templates (deliverable outside the 24h window) ---
+def _reminder_template(settings: Settings, due: date, today: date) -> str:
+    if due < today:
+        return settings.meta_template_overdue
+    if due == today:
+        return settings.meta_template_due
+    return settings.meta_template_pre_due
+
+
+def _reminder_text(settings: Settings, amount: float, due: date, name: str) -> str:
+    today = _today(settings)
+    if due < today:
+        return M.reminder_overdue(name, amount, due)
+    if due == today:
+        return M.reminder_due(name, amount, due)
+    return M.reminder_pre_due(name, amount, due, (due - today).days)
+
+
+def _next_cuota_amount(loan: Loan) -> float:
+    """What the customer must pay on the (next) due date: the first cuota of the
+    schedule — which equals the interest-inclusive total for single-payment loans."""
+    return loan_schedule(loan)[0].amount
+
+
+def _reminder_outgoing(settings: Settings, loan: Loan, cust: Customer) -> Outgoing:
+    """A customer-bound reminder that works even if the customer never wrote to us:
+    carries the approved-template name + params for Meta, and the equivalent free-form
+    text as the body/fallback for other providers."""
+    amount = _next_cuota_amount(loan)
+    today = _today(settings)
+    return Outgoing(
+        to=cust.phone_e164,
+        text=_reminder_text(settings, amount, loan.due_date, cust.name),
+        template=_reminder_template(settings, loan.due_date, today),
+        template_params=(cust.name, M.fmt_money(amount), M.fmt_date(loan.due_date)),
+    )
 
 
 # --- entrypoint ---
@@ -106,32 +229,48 @@ def handle_message(
     sender = msg.sender_e164
     if sender is None:  # group chat or unparseable number — ignore
         return []
-    if not _is_admin(sender, settings):
-        return _reply(sender, M.NON_ADMIN)
 
     text = msg.text.strip()
-    if text.casefold() == "salir":
-        crud.clear_state(session, sender)
-        return _reply(sender, M.ABORTED)
-
     state = crud.get_state(session, sender)
     if state is not None and _state_is_stale(state, datetime.now(UTC)):
         crud.clear_state(session, sender)
         state = None
-    if state is not None:
-        return _continue_flow(session, settings, sender, state, text)
-    return _start(session, settings, sender, text)
+
+    if _is_admin(sender, settings):
+        if _norm(text) == "salir":
+            crud.clear_state(session, sender)
+            return _reply(sender, M.ABORTED)
+        if state is not None and state.flow == "as_client":
+            customer = crud.find_customer_by_phone(session, sender)
+            if customer is None:  # loan deleted mid-simulation
+                crud.clear_state(session, sender)
+                return _reply(sender, M.AS_CLIENT_NOT_CUSTOMER)
+            return _client_engine(
+                session, settings, sender, customer, state, text, flow="as_client"
+            )
+        if state is not None:
+            return _continue_flow(session, settings, sender, state, text)
+        return _start(session, settings, sender, text)
+
+    customer = crud.find_customer_by_phone(session, sender)
+    if customer is None:
+        return _reply(sender, M.NON_ADMIN)
+    if _norm(text) == "salir":
+        crud.clear_state(session, sender)
+        state = None
+        text = ""
+    return _client_engine(session, settings, sender, customer, state, text, flow="client")
 
 
-# --- starting a command (no active flow) ---
+# =============================== ADMIN ENGINE ===============================
 def _start(
     session: Session, settings: Settings, sender: str, text: str
 ) -> list[Outgoing]:
     parts = text.split(maxsplit=1)
-    cmd = parts[0].casefold() if parts else ""
+    cmd = _norm(parts[0]) if parts else ""
     arg = parts[1].strip() if len(parts) > 1 else ""
 
-    if cmd in {"menú", "menu", "ayuda", "hola", "start", "/start", "/menu"}:
+    if cmd in {"menu", "ayuda", "hola", "start", "/start", "/menu"}:
         return _reply(sender, M.MENU)
     if cmd == "nuevo":
         crud.set_state(session, sender, "nuevo", "name", {})
@@ -144,6 +283,20 @@ def _start(
         return _begin_select(session, settings, sender, "cancelar", arg, M.ASK_REF_CANCELAR)
     if cmd == "recordar":
         return _begin_select(session, settings, sender, "recordar", arg, M.ASK_REF_RECORDAR)
+    if cmd == "tabla":
+        return _begin_select(session, settings, sender, "tabla", arg, M.ASK_REF_TABLA)
+    if cmd == "interes":
+        return _start_interes(session, settings, sender, arg)
+    if cmd == "pendientes":
+        return _render_pending(session, sender)
+    if cmd in {"aprobar", "rechazar"}:
+        return _decide_request(session, settings, sender, cmd, arg)
+    if cmd == "probar":
+        customer = crud.find_customer_by_phone(session, sender)
+        if customer is None:
+            return _reply(sender, M.AS_CLIENT_NOT_CUSTOMER)
+        crud.set_state(session, sender, "as_client", "idle", {})
+        return _reply(sender, M.AS_CLIENT_ON)
     return _reply(sender, M.UNKNOWN)
 
 
@@ -158,7 +311,7 @@ def _render_list(
     for loan, cust in rows:
         assert loan.id is not None
         lines.append(
-            M.list_line(loan.id, cust.name, loan.principal, loan.due_date,
+            M.list_line(loan.id, cust.name, loan_total(loan), loan.due_date,
                         loan.due_date < today)
         )
     return _reply(sender, "\n".join(lines))
@@ -186,7 +339,7 @@ def _resolve_ref(
     if len(matches) > 1:
         crud.set_state(session, sender, flow, "ref", {})
         lines = [
-            M.list_line(loan.id, cust.name, loan.principal, loan.due_date,  # type: ignore[arg-type]
+            M.list_line(loan.id, cust.name, loan_total(loan), loan.due_date,  # type: ignore[arg-type]
                         loan.due_date < today)
             for loan, cust in matches
         ]
@@ -198,30 +351,166 @@ def _resolve_ref(
     if flow == "recordar":
         crud.clear_state(session, sender)
         return [
-            Outgoing(cust.phone_e164, _reminder_text(settings, loan.principal,
-                                                     loan.due_date, cust.name)),
+            _reminder_outgoing(settings, loan, cust),
             Outgoing(sender, M.reminder_sent(cust.name)),
         ]
+
+    if flow == "tabla":
+        crud.clear_state(session, sender)
+        table = render_table(loan_schedule(loan))
+        return _reply(sender, M.amortization_message(
+            cust.name, loan_total(loan), loan.interest_rate, table))
 
     crud.set_state(session, sender, flow, "confirm",
                    {"loan_id": loan.id, "name": cust.name})
     if flow == "pagado":
-        return _reply(sender, M.confirm_paid(cust.name, loan.principal, loan.due_date))
-    return _reply(sender, M.confirm_cancel(cust.name, loan.principal, loan.due_date))
+        return _reply(sender, M.confirm_paid(cust.name, loan_total(loan), loan.due_date))
+    return _reply(sender, M.confirm_cancel(cust.name, loan_total(loan), loan.due_date))
 
 
-# --- continuing an active flow ---
+# --- interes (renegotiate the rate) ---
+def _start_interes(
+    session: Session, settings: Settings, sender: str, arg: str
+) -> list[Outgoing]:
+    tokens = arg.split()
+    if len(tokens) < 2:
+        return _reply(sender, M.USAGE_INTERES)
+    rate = _parse_rate(tokens[-1])
+    if rate is None:
+        return _reply(sender, M.BAD_INTEREST_CMD)
+    ref = " ".join(tokens[:-1])
+    matches = crud.find_active_loans_by_ref(session, ref)
+    if not matches:
+        return _reply(sender, M.not_found(ref))
+    if len(matches) > 1:
+        today = _today(settings)
+        lines = [
+            M.list_line(loan.id, cust.name, loan_total(loan), loan.due_date,  # type: ignore[arg-type]
+                        loan.due_date < today)
+            for loan, cust in matches
+        ]
+        return _reply(sender, M.multiple_matches(lines))
+    loan, cust = matches[0]
+    assert loan.id is not None
+    new_total = total_with_interest(loan.principal, rate)
+    crud.set_state(session, sender, "interes", "confirm",
+                   {"loan_id": loan.id, "name": cust.name, "rate": rate})
+    return _reply(sender, M.confirm_interest(
+        cust.name, loan.interest_rate, rate, new_total))
+
+
+# --- pendientes / aprobar / rechazar ---
+def _render_pending(session: Session, sender: str) -> list[Outgoing]:
+    payments = crud.pending_payments(session)
+    arrangements = crud.pending_arrangements(session)
+    if not payments and not arrangements:
+        return _reply(sender, M.PENDING_EMPTY)
+    lines = [M.pending_header()]
+    for payment, loan, cust in payments:
+        assert payment.id is not None and loan.id is not None
+        lines.append(M.pending_payment_line(payment.id, cust.name, payment.amount, loan.id))
+    for arrangement, loan, cust in arrangements:
+        assert arrangement.id is not None and loan.id is not None
+        lines.append(M.pending_arrangement_line(
+            arrangement.id, cust.name, arrangement.proposed_due_date, loan.id))
+    lines.append(M.PENDING_FOOTER)
+    return _reply(sender, "\n".join(lines))
+
+
+def _decide_request(
+    session: Session, settings: Settings, sender: str, cmd: str, arg: str
+) -> list[Outgoing]:
+    ref = _norm(arg)
+    if not ref or len(ref) < 2 or ref[0] not in {"p", "a"} or not ref[1:].isdigit():
+        return _reply(sender, M.USAGE_APPROVE)
+    if not _is_super_admin(sender, settings):
+        return _reply(sender, M.ONLY_SUPER_ADMIN)
+    approved = cmd == "aprobar"
+    status = ApprovalStatus.APPROVED if approved else ApprovalStatus.REJECTED
+    entity_id = int(ref[1:])
+    if ref[0] == "p":
+        return _decide_payment(session, settings, sender, entity_id, status, ref)
+    return _decide_arrangement(session, settings, sender, entity_id, status, ref)
+
+
+def _decide_payment(
+    session: Session, settings: Settings, sender: str, payment_id: int,
+    status: ApprovalStatus, ref: str,
+) -> list[Outgoing]:
+    payment = crud.decide_payment(session, payment_id, status)
+    if payment is None:
+        return _reply(sender, M.request_not_found(ref))
+    loan = session.get(Loan, payment.loan_id)
+    assert loan is not None and loan.id is not None
+    cust = session.get(Customer, loan.customer_id)
+    assert cust is not None
+
+    if status is ApprovalStatus.REJECTED:
+        return [
+            Outgoing(sender, M.payment_decided_admin(
+                payment_id, cust.name, approved=False, balance=0.0, paid_off=False)),
+            Outgoing(cust.phone_e164, M.payment_rejected_client(payment.amount)),
+        ]
+
+    balance = round(loan_total(loan) - crud.approved_paid_total(session, loan.id), 2)
+    paid_off = balance <= 0.005
+    if paid_off:
+        crud.set_loan_status(session, loan.id, LoanStatus.PAID)
+        client_text = M.payment_paid_off_client(payment.amount)
+    else:
+        client_text = M.payment_approved_client(payment.amount, balance)
+    return [
+        Outgoing(sender, M.payment_decided_admin(
+            payment_id, cust.name, approved=True, balance=balance, paid_off=paid_off)),
+        Outgoing(cust.phone_e164, client_text),
+    ]
+
+
+def _decide_arrangement(
+    session: Session, settings: Settings, sender: str, arrangement_id: int,
+    status: ApprovalStatus, ref: str,
+) -> list[Outgoing]:
+    arrangement = crud.decide_arrangement(session, arrangement_id, status)
+    if arrangement is None:
+        return _reply(sender, M.request_not_found(ref))
+    loan = session.get(Loan, arrangement.loan_id)
+    assert loan is not None and loan.id is not None
+    cust = session.get(Customer, loan.customer_id)
+    assert cust is not None
+    proposed = arrangement.proposed_due_date
+
+    if status is ApprovalStatus.APPROVED:
+        # Moving the date un-overdues the loan when the new date is in the future.
+        new_status = (
+            LoanStatus.ACTIVE
+            if loan.status is LoanStatus.OVERDUE and proposed >= _today(settings)
+            else None
+        )
+        crud.update_loan_terms(session, loan.id, due_date=proposed, status=new_status)
+        client_text = M.arrangement_approved_client(proposed)
+    else:
+        client_text = M.ARRANGEMENT_REJECTED_CLIENT
+    return [
+        Outgoing(sender, M.arrangement_decided_admin(
+            arrangement_id, cust.name, status is ApprovalStatus.APPROVED, proposed)),
+        Outgoing(cust.phone_e164, client_text),
+    ]
+
+
+# --- continuing an active admin flow ---
 def _continue_flow(
     session: Session, settings: Settings, sender: str, state: ConvState, text: str
 ) -> list[Outgoing]:
     draft = crud.load_draft(state)
     if state.flow == "nuevo":
         return _flow_nuevo(session, settings, sender, state.step, draft, text)
-    if state.flow in {"pagado", "cancelar", "recordar"}:
+    if state.flow in {"pagado", "cancelar", "recordar", "tabla"}:
         if state.step == "ref":
             return _resolve_ref(session, settings, sender, state.flow, text)
         if state.step == "confirm":
             return _confirm_action(session, settings, sender, state.flow, draft, text)
+    if state.flow == "interes" and state.step == "confirm":
+        return _confirm_interes(session, settings, sender, draft, text)
     crud.clear_state(session, sender)
     return _reply(sender, M.UNKNOWN)
 
@@ -251,6 +540,42 @@ def _flow_nuevo(
         if amount is None:
             return _reply(sender, M.BAD_AMOUNT)
         draft["amount"] = amount
+        crud.set_state(session, sender, "nuevo", "interest", draft)
+        return _reply(sender, M.ask_interest(settings.default_interest_rate))
+
+    if step == "interest":
+        if _norm(text) in {"ok", "si", "va", "sale", "default"}:
+            rate = settings.default_interest_rate
+        else:
+            parsed = _parse_rate(text)
+            if parsed is None:
+                return _reply(sender, M.BAD_INTEREST)
+            rate = parsed
+        draft["rate"] = rate
+        crud.set_state(session, sender, "nuevo", "installments", draft)
+        return _reply(sender, M.ASK_INSTALLMENTS)
+
+    if step == "installments":
+        if _norm(text) in {"ok", "1", "uno", "unico"}:
+            count = 1
+        else:
+            parsed_count = _parse_installments(text)
+            if parsed_count is None:
+                return _reply(sender, M.BAD_INSTALLMENTS)
+            count = parsed_count
+        draft["installments"] = count
+        if count == 1:
+            draft["frequency"] = PaymentFrequency.UNICO.value
+            crud.set_state(session, sender, "nuevo", "due", draft)
+            return _reply(sender, M.ASK_DUE)
+        crud.set_state(session, sender, "nuevo", "frequency", draft)
+        return _reply(sender, M.ASK_FREQUENCY)
+
+    if step == "frequency":
+        freq = _parse_frequency(text)
+        if freq is None:
+            return _reply(sender, M.BAD_FREQUENCY)
+        draft["frequency"] = freq.value
         crud.set_state(session, sender, "nuevo", "due", draft)
         return _reply(sender, M.ASK_DUE)
 
@@ -258,12 +583,27 @@ def _flow_nuevo(
         due = _parse_due_date(text)
         if due is None:
             return _reply(sender, M.BAD_DATE)
-        if due < _today(settings):
-            return _reply(sender, M.DATE_IN_PAST)
+        # Past dates are ALLOWED: real portfolios include already-overdue loans
+        # (cartera vencida) that still need registering and collecting.
         draft["due"] = due.isoformat()
         crud.set_state(session, sender, "nuevo", "confirm", draft)
+        amount = float(draft["amount"])  # type: ignore[arg-type]
+        rate = float(draft.get("rate", 0.0))  # type: ignore[arg-type]
+        count = int(draft.get("installments", 1))  # type: ignore[call-overload]
+        freq = PaymentFrequency(str(draft.get("frequency", "unico")))
+        rows = schedule(amount, rate, count, freq, due)
         return _reply(sender, M.confirm_new_loan(
-            str(draft["name"]), str(draft["phone"]), float(draft["amount"]), due))  # type: ignore[arg-type]
+            name=str(draft["name"]),
+            phone=str(draft["phone"]),
+            amount=amount,
+            rate=rate,
+            total=total_with_interest(amount, rate),
+            installments=count,
+            frequency=freq,
+            cuota=rows[0].amount,
+            due=due,
+            already_overdue=due < _today(settings),
+        ))
 
     if step == "confirm":
         ans = _parse_yes_no(text)
@@ -272,13 +612,29 @@ def _flow_nuevo(
         if not ans:
             crud.clear_state(session, sender)
             return _reply(sender, M.NOT_CONFIRMED)
+        due = date.fromisoformat(str(draft["due"]))
+        overdue = due < _today(settings)
         customer = crud.get_or_create_customer(
             session, str(draft["name"]), str(draft["phone"]))
         assert customer.id is not None
-        crud.create_loan(session, customer.id, float(draft["amount"]),  # type: ignore[arg-type]
-                         date.fromisoformat(str(draft["due"])))
+        loan = crud.create_loan(
+            session,
+            customer.id,
+            float(draft["amount"]),  # type: ignore[arg-type]
+            due,
+            interest_rate=float(draft.get("rate", 0.0)),  # type: ignore[arg-type]
+            installments=int(draft.get("installments", 1)),  # type: ignore[call-overload]
+            frequency=PaymentFrequency(str(draft.get("frequency", "unico"))),
+            status=LoanStatus.OVERDUE if overdue else LoanStatus.ACTIVE,
+        )
         crud.clear_state(session, sender)
-        return _reply(sender, M.loan_created(settings.pre_due_days))
+        ack = M.LOAN_CREATED_OVERDUE if overdue else M.loan_created(settings.pre_due_days)
+        # Instant first contact: the customer gets their reminder right now, as a
+        # template (they've never written to us, so free-form would die with 131047).
+        return [
+            Outgoing(sender, ack),
+            _reminder_outgoing(settings, loan, customer),
+        ]
 
     crud.clear_state(session, sender)
     return _reply(sender, M.UNKNOWN)
@@ -305,12 +661,209 @@ def _confirm_action(
     return _reply(sender, M.cancel_done(name))
 
 
-def _reminder_text(
-    settings: Settings, amount: float, due: date, name: str
-) -> str:
+def _confirm_interes(
+    session: Session, settings: Settings, sender: str,
+    draft: dict[str, object], text: str,
+) -> list[Outgoing]:
+    ans = _parse_yes_no(text)
+    if ans is None:
+        return _reply(sender, M.ASK_YES_NO)
+    if not ans:
+        crud.clear_state(session, sender)
+        return _reply(sender, M.ABORTED)
+    loan_id = int(draft["loan_id"])  # type: ignore[call-overload]
+    rate = float(draft["rate"])  # type: ignore[arg-type]
+    name = str(draft.get("name", ""))
+    loan = crud.update_loan_terms(session, loan_id, interest_rate=rate)
+    crud.clear_state(session, sender)
+    if loan is None:
+        return _reply(sender, M.not_found(f"#{loan_id}"))
+    return _reply(sender, M.interest_done(name, rate, loan_total(loan)))
+
+
+# =============================== CLIENT ENGINE ===============================
+# `flow` is "client" for real customers and "as_client" for an admin simulating
+# their own customer record (command `probar`). Both share the same step machine;
+# the only difference is what "done" means: as_client stays in simulation, a real
+# client's state is simply cleared.
+def _client_idle(session: Session, sender: str, flow: str) -> None:
+    if flow == "as_client":
+        crud.set_state(session, sender, "as_client", "idle", {})
+    else:
+        crud.clear_state(session, sender)
+
+
+def _client_engine(
+    session: Session, settings: Settings, sender: str, customer: Customer,
+    state: ConvState | None, text: str, flow: str,
+) -> list[Outgoing]:
+    assert customer.id is not None
+    loans = crud.loans_for_customer(session, customer.id)
+
+    in_substep = state is not None and state.flow == flow and state.step not in {"", "idle"}
+    if in_substep:
+        assert state is not None
+        return _client_continue(
+            session, settings, sender, customer, loans, state, text, flow)
+
+    if not loans:
+        return _reply(sender, M.client_no_loans(customer.name))
+
+    # Intent parsing — order matters: "arreglo de pago" contains "pago", so
+    # arrangement keywords are checked before payment ones.
+    t = _norm(text)
+    if "saldo" in t or "debo" in t or "estado" in t:
+        return _client_dispatch(session, settings, sender, customer, loans, "saldo", flow)
+    if "tabla" in t or "tabulador" in t or "plan" in t:
+        return _client_dispatch(session, settings, sender, customer, loans, "tabla", flow)
+    if "arregl" in t or "acuerd" in t or "prorrog" in t or "fecha" in t:
+        return _client_dispatch(session, settings, sender, customer, loans, "arreglo", flow)
+    if "pagu" in t or "abon" in t or t in {"pago", "ya pago", "deposite", "ya deposite"}:
+        return _client_dispatch(session, settings, sender, customer, loans, "pague", flow)
+
+    loan = loans[0]
+    assert loan.id is not None
+    balance = _loan_balance(session, loan)
+    return _reply(sender, M.client_menu(
+        customer.name, balance, loan.due_date,
+        loan.due_date < _today(settings)))
+
+
+def _loan_balance(session: Session, loan: Loan) -> float:
+    assert loan.id is not None
+    return round(loan_total(loan) - crud.approved_paid_total(session, loan.id), 2)
+
+
+def _client_dispatch(
+    session: Session, settings: Settings, sender: str, customer: Customer,
+    loans: list[Loan], action: str, flow: str,
+) -> list[Outgoing]:
+    """Run `action` if there's exactly one loan; otherwise ask which loan first."""
+    if len(loans) == 1:
+        return _client_run(session, settings, sender, customer, loans[0], action, flow)
+    lines = [
+        f"{i}) {M.fmt_money(loan_total(loan))} — vence {M.fmt_date(loan.due_date)}"
+        for i, loan in enumerate(loans, start=1)
+    ]
+    crud.set_state(session, sender, flow, "pick",
+                   {"action": action, "loan_ids": [loan.id for loan in loans]})
+    return _reply(sender, M.client_pick_loan(lines))
+
+
+def _client_run(
+    session: Session, settings: Settings, sender: str, customer: Customer,
+    loan: Loan, action: str, flow: str,
+) -> list[Outgoing]:
+    assert loan.id is not None
     today = _today(settings)
-    if due < today:
-        return M.reminder_overdue(name, amount, due)
-    if due == today:
-        return M.reminder_due(name, amount, due)
-    return M.reminder_pre_due(name, amount, due, (due - today).days)
+
+    if action == "saldo":
+        pending_amount = round(sum(
+            p.amount for p, pl, _ in crud.pending_payments(session) if pl.id == loan.id
+        ), 2)
+        _client_idle(session, sender, flow)
+        return _reply(sender, M.client_saldo(
+            name=customer.name,
+            total=loan_total(loan),
+            paid=crud.approved_paid_total(session, loan.id),
+            balance=_loan_balance(session, loan),
+            pending_amount=pending_amount,
+            due=loan.due_date,
+            overdue=loan.due_date < today,
+        ))
+
+    if action == "tabla":
+        _client_idle(session, sender, flow)
+        table = render_table(loan_schedule(loan))
+        return _reply(sender, M.amortization_message(
+            customer.name, loan_total(loan), loan.interest_rate, table))
+
+    if action == "pague":
+        crud.set_state(session, sender, flow, "pago_amount", {"loan_id": loan.id})
+        return _reply(sender, M.ASK_PAYMENT_AMOUNT)
+
+    # action == "arreglo"
+    crud.set_state(session, sender, flow, "arreglo_date", {"loan_id": loan.id})
+    return _reply(sender, M.ASK_ARRANGEMENT_DATE)
+
+
+def _client_continue(
+    session: Session, settings: Settings, sender: str, customer: Customer,
+    loans: list[Loan], state: ConvState, text: str, flow: str,
+) -> list[Outgoing]:
+    draft = crud.load_draft(state)
+    step = state.step
+
+    if step == "pick":
+        loan_ids = [int(x) for x in draft.get("loan_ids", [])]  # type: ignore[union-attr]
+        choice = text.strip().rstrip(")")
+        if not choice.isdigit() or not (1 <= int(choice) <= len(loan_ids)):
+            lines = [
+                f"{i}) préstamo #{loan_id}" for i, loan_id in enumerate(loan_ids, start=1)
+            ]
+            return _reply(sender, M.client_pick_loan(lines))
+        loan = session.get(Loan, loan_ids[int(choice) - 1])
+        if loan is None:
+            _client_idle(session, sender, flow)
+            return _reply(sender, M.CLIENT_UNKNOWN)
+        return _client_run(
+            session, settings, sender, customer, loan, str(draft.get("action", "saldo")),
+            flow)
+
+    if step == "pago_amount":
+        amount = _parse_amount(text)
+        if amount is None:
+            return _reply(sender, M.BAD_AMOUNT)
+        draft["amount"] = amount
+        crud.set_state(session, sender, flow, "pago_confirm", draft)
+        return _reply(sender, M.confirm_payment_report(amount))
+
+    if step == "pago_confirm":
+        ans = _parse_yes_no(text)
+        if ans is None:
+            return _reply(sender, M.ASK_YES_NO)
+        _client_idle(session, sender, flow)
+        if not ans:
+            return _reply(sender, M.CLIENT_UNKNOWN)
+        loan_id = int(draft["loan_id"])  # type: ignore[call-overload]
+        amount = float(draft["amount"])  # type: ignore[arg-type]
+        payment = crud.create_payment(session, loan_id, amount, reported_by=sender)
+        assert payment.id is not None
+        loan = session.get(Loan, loan_id)
+        balance = _loan_balance(session, loan) if loan is not None else 0.0
+        out = [Outgoing(sender, M.payment_reported_client(amount))]
+        for admin in _super_admin_targets(settings):
+            out.append(Outgoing(admin, M.payment_request_admin(
+                payment.id, customer.name, amount, loan_id, balance)))
+        return out
+
+    if step == "arreglo_date":
+        proposed = _parse_due_date(text)
+        if proposed is None:
+            return _reply(sender, M.BAD_DATE)
+        if proposed < _today(settings):
+            return _reply(sender, M.ARRANGEMENT_DATE_PAST)
+        draft["proposed"] = proposed.isoformat()
+        crud.set_state(session, sender, flow, "arreglo_confirm", draft)
+        return _reply(sender, M.confirm_arrangement_client(proposed))
+
+    if step == "arreglo_confirm":
+        ans = _parse_yes_no(text)
+        if ans is None:
+            return _reply(sender, M.ASK_YES_NO)
+        _client_idle(session, sender, flow)
+        if not ans:
+            return _reply(sender, M.CLIENT_UNKNOWN)
+        loan_id = int(draft["loan_id"])  # type: ignore[call-overload]
+        proposed = date.fromisoformat(str(draft["proposed"]))
+        arrangement = crud.create_arrangement(
+            session, loan_id, proposed, reported_by=sender)
+        assert arrangement.id is not None
+        out = [Outgoing(sender, M.arrangement_reported_client(proposed))]
+        for admin in _super_admin_targets(settings):
+            out.append(Outgoing(admin, M.arrangement_request_admin(
+                arrangement.id, customer.name, proposed, loan_id, note=None)))
+        return out
+
+    _client_idle(session, sender, flow)
+    return _reply(sender, M.CLIENT_UNKNOWN)

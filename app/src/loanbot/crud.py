@@ -13,10 +13,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from loanbot.models import (
+    ApprovalStatus,
+    Arrangement,
     ConvState,
     Customer,
     Loan,
     LoanStatus,
+    Payment,
+    PaymentFrequency,
     ReminderKind,
     ReminderLog,
 )
@@ -37,11 +41,73 @@ def get_or_create_customer(session: Session, name: str, phone_e164: str) -> Cust
     return customer
 
 
+def find_customer_by_phone(session: Session, phone_e164: str) -> Customer | None:
+    """Exact match on canonical E.164 (both sides normalized by phones.to_e164)."""
+    return session.exec(
+        select(Customer).where(Customer.phone_e164 == phone_e164)
+    ).first()
+
+
 # --- Loans ---
 def create_loan(
-    session: Session, customer_id: int, principal: float, due: date
+    session: Session,
+    customer_id: int,
+    principal: float,
+    due: date,
+    *,
+    interest_rate: float = 0.0,
+    installments: int = 1,
+    frequency: PaymentFrequency = PaymentFrequency.UNICO,
+    status: LoanStatus = LoanStatus.ACTIVE,
 ) -> Loan:
-    loan = Loan(customer_id=customer_id, principal=principal, due_date=due)
+    loan = Loan(
+        customer_id=customer_id,
+        principal=principal,
+        due_date=due,
+        interest_rate=interest_rate,
+        installments=installments,
+        frequency=frequency,
+        status=status,
+    )
+    session.add(loan)
+    session.commit()
+    session.refresh(loan)
+    return loan
+
+
+def loans_for_customer(
+    session: Session, customer_id: int
+) -> list[Loan]:
+    """This customer's still-owed loans (active + overdue), oldest due first."""
+    rows = session.exec(
+        select(Loan)
+        .where(
+            Loan.customer_id == customer_id,
+            Loan.status.in_([LoanStatus.ACTIVE, LoanStatus.OVERDUE]),  # type: ignore[attr-defined]
+        )
+        .order_by(Loan.due_date)  # type: ignore[arg-type]
+    ).all()
+    return list(rows)
+
+
+def update_loan_terms(
+    session: Session,
+    loan_id: int,
+    *,
+    interest_rate: float | None = None,
+    due_date: date | None = None,
+    status: LoanStatus | None = None,
+) -> Loan | None:
+    """Renegotiation helper: change rate / due date / status in one commit."""
+    loan = session.get(Loan, loan_id)
+    if loan is None:
+        return None
+    if interest_rate is not None:
+        loan.interest_rate = interest_rate
+    if due_date is not None:
+        loan.due_date = due_date
+    if status is not None:
+        loan.status = status
     session.add(loan)
     session.commit()
     session.refresh(loan)
@@ -85,6 +151,111 @@ def set_loan_status(session: Session, loan_id: int, status: LoanStatus) -> None:
         loan.status = status
         session.add(loan)
         session.commit()
+
+
+# --- Payments (client-reported, super-admin approved) ---
+def create_payment(
+    session: Session, loan_id: int, amount: float, reported_by: str,
+    note: str | None = None,
+) -> Payment:
+    payment = Payment(
+        loan_id=loan_id, amount=amount, reported_by=reported_by, note=note
+    )
+    session.add(payment)
+    session.commit()
+    session.refresh(payment)
+    return payment
+
+
+def get_payment(session: Session, payment_id: int) -> Payment | None:
+    return session.get(Payment, payment_id)
+
+
+def decide_payment(
+    session: Session, payment_id: int, status: ApprovalStatus
+) -> Payment | None:
+    """Approve/reject a PENDING payment. Returns None if missing or already decided
+    (idempotency: a double 'aprobar p3' must not apply twice)."""
+    payment = session.get(Payment, payment_id)
+    if payment is None or payment.status is not ApprovalStatus.PENDING:
+        return None
+    payment.status = status
+    payment.decided_at = datetime.now(UTC)
+    session.add(payment)
+    session.commit()
+    session.refresh(payment)
+    return payment
+
+
+def approved_paid_total(session: Session, loan_id: int) -> float:
+    """Sum of APPROVED payments for a loan, in pesos."""
+    rows = session.exec(
+        select(Payment).where(
+            Payment.loan_id == loan_id,
+            Payment.status == ApprovalStatus.APPROVED,
+        )
+    ).all()
+    return round(sum(p.amount for p in rows), 2)
+
+
+def pending_payments(
+    session: Session,
+) -> list[tuple[Payment, Loan, Customer]]:
+    rows = session.exec(
+        select(Payment, Loan, Customer)
+        .join(Loan, Loan.id == Payment.loan_id)  # type: ignore[arg-type]
+        .join(Customer, Customer.id == Loan.customer_id)  # type: ignore[arg-type]
+        .where(Payment.status == ApprovalStatus.PENDING)
+        .order_by(Payment.id)  # type: ignore[arg-type]
+    ).all()
+    return list(rows)
+
+
+# --- Arrangements (move the due date, super-admin approved) ---
+def create_arrangement(
+    session: Session, loan_id: int, proposed_due: date, reported_by: str,
+    note: str | None = None,
+) -> Arrangement:
+    arrangement = Arrangement(
+        loan_id=loan_id, proposed_due_date=proposed_due,
+        reported_by=reported_by, note=note,
+    )
+    session.add(arrangement)
+    session.commit()
+    session.refresh(arrangement)
+    return arrangement
+
+
+def get_arrangement(session: Session, arrangement_id: int) -> Arrangement | None:
+    return session.get(Arrangement, arrangement_id)
+
+
+def decide_arrangement(
+    session: Session, arrangement_id: int, status: ApprovalStatus
+) -> Arrangement | None:
+    """Approve/reject a PENDING arrangement (None if missing/already decided)."""
+    arrangement = session.get(Arrangement, arrangement_id)
+    if arrangement is None or arrangement.status is not ApprovalStatus.PENDING:
+        return None
+    arrangement.status = status
+    arrangement.decided_at = datetime.now(UTC)
+    session.add(arrangement)
+    session.commit()
+    session.refresh(arrangement)
+    return arrangement
+
+
+def pending_arrangements(
+    session: Session,
+) -> list[tuple[Arrangement, Loan, Customer]]:
+    rows = session.exec(
+        select(Arrangement, Loan, Customer)
+        .join(Loan, Loan.id == Arrangement.loan_id)  # type: ignore[arg-type]
+        .join(Customer, Customer.id == Loan.customer_id)  # type: ignore[arg-type]
+        .where(Arrangement.status == ApprovalStatus.PENDING)
+        .order_by(Arrangement.id)  # type: ignore[arg-type]
+    ).all()
+    return list(rows)
 
 
 # --- Reminders (daily scan + idempotency) ---

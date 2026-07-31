@@ -20,9 +20,15 @@ engine = create_engine(_settings.database_url, echo=False, connect_args=_connect
 
 
 def init_db() -> None:
-    """Create tables that don't exist yet. Models must be imported first."""
-    from loanbot import models  # noqa: F401  (registers tables on SQLModel.metadata)
+    """Migrate existing tables, then create the missing ones.
 
+    Order matters: ``run_migrations`` adds new columns to tables that already
+    exist (create_all would silently skip them), and ``create_all`` then builds
+    any brand-new tables."""
+    from loanbot import models  # noqa: F401  (registers tables on SQLModel.metadata)
+    from loanbot.migrations import run_migrations
+
+    run_migrations(engine)
     SQLModel.metadata.create_all(engine)
 
 

@@ -30,18 +30,31 @@ class Settings(BaseSettings):
     # "meta"      -> official WhatsApp Cloud API (production path since 2026-07; the
     #                unofficial pairing broke globally in April 2026).
     # "evolution" -> legacy unofficial Evolution/Baileys stack (kept for local sims).
+    # "console"   -> no network at all: sends are logged (and optionally written to
+    #                CONSOLE_OUTBOX_PATH). Lets the whole bot run for a demo or test
+    #                without a token, a chip, or the internet. See console_client.py.
     whatsapp_provider: str = "evolution"
 
+    # When provider=console, append every simulated send to this file as JSON lines
+    # (one object per message). Empty = log only. Used by scripts/demo_conversation.py
+    # to print the reply transcript; harmless for the other providers.
+    console_outbox_path: str = ""
+
     # --- Meta WhatsApp Cloud API (official) ---
-    meta_api_version: str = "v23.0"
+    meta_api_version: str = "v25.0"
     meta_access_token: str = ""      # System User token (or temp token during setup)
     meta_phone_number_id: str = ""   # the bot line's Phone Number ID (not the number)
     meta_waba_id: str = ""           # WhatsApp Business Account ID (template mgmt)
     meta_verify_token: str = ""      # shared secret echoed in the webhook GET handshake
     meta_app_secret: str = ""        # validates X-Hub-Signature-256 on webhook POSTs
-    # Optional pre-approved utility template for business-initiated reminders
-    # (outside the 24h service window). Empty = send free-form text (Fase 3 wires this).
-    meta_reminder_template: str = ""
+    # Pre-approved utility templates for business-initiated reminders. Outside the
+    # 24h service window Meta only delivers templates (free-form fails with 131047),
+    # so when the provider is "meta" every reminder goes out as one of these.
+    # Names must match approved templates on the WABA (create them with
+    # `python scripts/meta_templates.py create`). Language: es_MX.
+    meta_template_pre_due: str = "recordatorio_previo"
+    meta_template_due: str = "recordatorio_hoy"
+    meta_template_overdue: str = "recordatorio_vencido"
 
     # --- Evolution API (legacy WhatsApp engine) ---
     evolution_base_url: str = "http://localhost:8080"
@@ -60,22 +73,29 @@ class Settings(BaseSettings):
     # NoDecode disables pydantic-settings' default JSON parsing of this list so our
     # comma-separated-string validator below can run instead.
     admin_phones: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Numbers that APPROVE client requests (reported payments, arrangements) — the
+    # business owner. Empty = the admin_phones approve. Super admins can also use
+    # every regular admin command.
+    super_admin_phones: Annotated[list[str], NoDecode] = Field(default_factory=list)
     # Shared secret guarding internal/debug endpoints like /admin/run-reminders.
     # Defaults to "" so the validator below can fail loudly at boot if the operator
     # forgot to set ADMIN_TOKEN (or left the placeholder from .env.example).
     admin_token: str = ""
 
-    # --- Localization / reminders ---
+    # --- Localization / reminders / lending defaults ---
     timezone: str = "America/Mexico_City"
     default_country: str = "MX"  # used to parse local numbers like "2001234567"
     pre_due_days: int = 3        # remind this many days before due date
     overdue_every_days: int = 2  # re-remind overdue loans every N days
     send_hour: int = 9           # local hour for the daily reminder scan
+    # Simple-interest % offered by default when registering a loan ("al 10%").
+    # Renegotiable per loan at capture time or later (admin command `interes`).
+    default_interest_rate: float = 10.0
 
-    @field_validator("admin_phones", mode="before")
+    @field_validator("admin_phones", "super_admin_phones", mode="before")
     @classmethod
     def _split_csv(cls, value: object) -> object:
-        """Allow ADMIN_PHONES to be a comma-separated string in the environment."""
+        """Allow ADMIN_PHONES / SUPER_ADMIN_PHONES to be comma-separated strings."""
         if isinstance(value, str):
             return [p.strip() for p in value.split(",") if p.strip()]
         return value
@@ -84,9 +104,9 @@ class Settings(BaseSettings):
     @classmethod
     def _known_provider(cls, value: str) -> str:
         provider = value.strip().lower()
-        if provider not in {"evolution", "meta"}:
+        if provider not in {"evolution", "meta", "console"}:
             raise ValueError(
-                f"WHATSAPP_PROVIDER must be 'meta' or 'evolution', got {value!r}"
+                f"WHATSAPP_PROVIDER must be 'meta', 'evolution' or 'console', got {value!r}"
             )
         return provider
 
