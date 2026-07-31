@@ -89,6 +89,34 @@ def schedule(
     return rows
 
 
+@dataclass(frozen=True)
+class NextPayment:
+    number: int    # cuota number this belongs to (1-based)
+    due: date
+    amount: float  # what's still owed on it — the *whole* cuota unless partially paid
+
+
+def next_unpaid(rows: list[Installment], paid: float) -> NextPayment | None:
+    """The first cuota that `paid` (total approved payments) hasn't covered yet.
+
+    This is what makes a loan in installments behave: once cuota 1 is approved the
+    borrower's next due date moves to cuota 2, so they stop being reminded — and
+    marked overdue — for money they already paid. ``None`` means everything owed is
+    covered (the loan should be marked PAID).
+    """
+    cumulative = 0.0
+    for row in rows:
+        cumulative = round(cumulative + row.amount, 2)
+        still_owed = round(cumulative - paid, 2)
+        if still_owed > 0.005:
+            return NextPayment(number=row.number, due=row.due, amount=still_owed)
+    return None
+
+
+def loan_next_payment(loan: Loan, paid: float) -> NextPayment | None:
+    return next_unpaid(loan_schedule(loan), paid)
+
+
 def loan_schedule(loan: Loan) -> list[Installment]:
     return schedule(
         loan.principal, loan.interest_rate, loan.installments,

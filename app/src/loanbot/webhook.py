@@ -204,14 +204,23 @@ async def webhook(request: Request) -> dict[str, bool]:
     if not isinstance(payload, dict):
         return {"ok": True}
 
+    on_meta = settings.whatsapp_provider == "meta"
     if payload.get("object") == "whatsapp_business_account":
-        if settings.meta_app_secret:
+        # On the Meta provider the signature check is mandatory: with no secret the
+        # compare fails and we 401, rather than silently accepting forged admin commands.
+        if settings.meta_app_secret or on_meta:
             header = request.headers.get("x-hub-signature-256", "")
             if not _valid_meta_signature(settings.meta_app_secret, raw_body, header):
                 logger.warning("webhook: rejected Meta POST with bad/missing signature")
                 raise HTTPException(status_code=401, detail="unauthorized")
         messages = parse_meta_inbound(payload)
     else:
+        # The Evolution branch authenticates with an optional token, so it must never
+        # be reachable while we're on Meta — otherwise anyone could POST an
+        # Evolution-shaped body with an admin's number in `remoteJid` and run commands.
+        if on_meta:
+            logger.warning("webhook: rejected non-Meta payload while provider=meta")
+            raise HTTPException(status_code=401, detail="unauthorized")
         if settings.webhook_token:
             provided = request.headers.get("x-webhook-token", "")
             if not hmac.compare_digest(provided, settings.webhook_token):

@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     meta_template_pre_due: str = "recordatorio_previo"
     meta_template_due: str = "recordatorio_hoy"
     meta_template_overdue: str = "recordatorio_vencido"
+    # Sent when a super admin decides a client request (payment / arrangement): the
+    # client may well be outside their 24h window by the time the decision lands.
+    meta_template_update: str = "actualizacion_cuenta"
 
     # --- Evolution API (legacy WhatsApp engine) ---
     evolution_base_url: str = "http://localhost:8080"
@@ -121,6 +124,9 @@ class Settings(BaseSettings):
                     ("META_ACCESS_TOKEN", self.meta_access_token),
                     ("META_PHONE_NUMBER_ID", self.meta_phone_number_id),
                     ("META_VERIFY_TOKEN", self.meta_verify_token),
+                    # Without it the webhook can't verify X-Hub-Signature-256 and
+                    # anyone could forge admin commands — fail closed at boot.
+                    ("META_APP_SECRET", self.meta_app_secret),
                 )
                 if not val
             ]

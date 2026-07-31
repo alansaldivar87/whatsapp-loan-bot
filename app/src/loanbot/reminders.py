@@ -27,7 +27,7 @@ from sqlmodel import Session
 
 from loanbot import crud
 from loanbot import messages_es_mx as M
-from loanbot.amortization import loan_schedule
+from loanbot.amortization import loan_next_payment
 from loanbot.commands import Outgoing
 from loanbot.config import Settings
 from loanbot.models import ReminderKind
@@ -80,7 +80,13 @@ def plan_reminders(
     planned: list[PlannedReminder] = []
     for loan, cust in crud.list_active_loans(session):
         assert loan.id is not None
-        delta = (loan.due_date - today).days
+        # What they owe NEXT — the first cuota their approved payments haven't covered.
+        # Using loan.due_date here would chase a borrower who already paid cuota 1, and
+        # would never remind them about cuotas 2..N.
+        nxt = loan_next_payment(loan, crud.approved_paid_total(session, loan.id))
+        if nxt is None:
+            continue  # fully covered; the approval path marks it PAID
+        delta = (nxt.due - today).days
 
         kind: ReminderKind | None = None
         if delta == settings.pre_due_days:
@@ -102,19 +108,16 @@ def plan_reminders(
             if last is not None and (today - last).days < settings.overdue_every_days:
                 continue
 
-        # What the customer owes on the due date: the first cuota of the derived
-        # schedule (== interest-inclusive total for single-payment loans).
-        amount = loan_schedule(loan)[0].amount
         planned.append(
             PlannedReminder(
                 loan_id=loan.id,
                 customer_name=cust.name,
                 customer_phone=cust.phone_e164,
                 kind=kind,
-                text=_message_for(kind, cust.name, amount, loan.due_date, today),
+                text=_message_for(kind, cust.name, nxt.amount, nxt.due, today),
                 template=_template_for(kind, settings),
                 template_params=(
-                    cust.name, M.fmt_money(amount), M.fmt_date(loan.due_date)
+                    cust.name, M.fmt_money(nxt.amount), M.fmt_date(nxt.due)
                 ),
             )
         )
