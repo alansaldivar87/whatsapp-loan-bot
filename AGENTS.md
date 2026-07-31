@@ -1,7 +1,10 @@
 # AGENTS.md
 
-WhatsApp loan-reminder bot: Mexican Spanish (tú) admin commands + automated daily
-overdue reminders via Evolution API (Baileys) + FastAPI + Postgres + APScheduler.
+WhatsApp loan bot: Mexican Spanish (tú) admin commands, client self-service with
+super-admin approval, interest/amortization, and automated daily reminders.
+FastAPI + Postgres + APScheduler behind swappable WhatsApp providers: **Meta Cloud
+API (official, current)**, Evolution API (Baileys, legacy), console (offline dev).
+Operational rules (prod VM, Meta API lessons, scripts) live in `CLAUDE.md`.
 
 ## Setup commands
 
@@ -11,12 +14,15 @@ overdue reminders via Evolution API (Baileys) + FastAPI + Postgres + APScheduler
 - Test:          `cd app && uv run pytest`
 - Lint:          `cd app && uv run ruff check src tests`
 - Typecheck:     `cd app && uv run mypy src`
-- Connect QR:    `pwsh ./infra/connect.ps1` (after `docker compose ps` is healthy)
+- Demo offline:  `python scripts/demo_conversation.py` (provider console, sin red)
+- Connect QR:    `pwsh ./infra/connect.ps1` (solo provider Evolution, legacy)
 
 ## Project layout
 
 - `app/src/loanbot/` — the FastAPI service (12 modules; see `.harness/docs/architecture.md`)
-- `app/tests/` — pytest suite (6 files, fixtures in `conftest.py`)
+- `app/tests/` — pytest suite (fixtures in `conftest.py`)
+- `scripts/` — stdlib-only ops CLIs (Meta API, VM de producción); see `scripts/README.md`
+- `.claude/agents/` — subagentes `vm-prod` y `meta-api` para trabajo operativo
 - `app/pyproject.toml` + `app/uv.lock` — Python 3.12+ deps via uv
 - `app/Dockerfile` — non-root, uv-based production image
 - `infra/postgres/init.sql` — creates the `loanbot` Postgres database on first boot
@@ -32,7 +38,9 @@ overdue reminders via Evolution API (Baileys) + FastAPI + Postgres + APScheduler
 - ruff: line length 100, rules E/F/I/UP/B/SIM
 - No logic in `__init__.py` files (just `__version__`)
 - All user-facing copy lives in `src/loanbot/messages_es_mx.py` (Spanish tú, NEVER voseo)
-- DB ops in `src/loanbot/crud.py`; command logic in `commands.py`; HTTP in `evolution_client.py`
+- DB ops in `src/loanbot/crud.py`; command logic in `commands.py` (pure); providers in
+  `meta_client.py` / `evolution_client.py` / `console_client.py` behind `wa.py`
+- Interest/schedule math in `amortization.py` — derived from the Loan row, never stored
 - Pure planner / effectful runner split (see `reminders.py`); keep new engine code in the same shape
 
 ## Testing instructions

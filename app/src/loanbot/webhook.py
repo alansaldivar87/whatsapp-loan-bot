@@ -33,7 +33,7 @@ from loanbot.config import get_settings
 from loanbot.db import engine
 from loanbot.phones import jid_to_e164, to_e164
 from loanbot.schema import InboundMessage
-from loanbot.wa import make_wa_client
+from loanbot.wa import make_wa_client, send_outgoing
 
 logger = logging.getLogger("loanbot.webhook")
 router = APIRouter()
@@ -246,6 +246,8 @@ async def webhook(request: Request) -> dict[str, bool]:
     if replies:
         async with make_wa_client(settings) as client:
             for out in replies:
-                await client.send_text(out.to, out.text)
+                # send_outgoing routes template-bearing messages (reminders, first
+                # contact) through send_template so they deliver outside the 24h window.
+                await send_outgoing(client, out)
 
     return {"ok": True}
