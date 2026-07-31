@@ -60,7 +60,7 @@ código y comandos de desarrollo). Léelas antes de tocar producción o la API d
 | `scripts/meta_templates.py` | crear/listar/borrar plantillas de la WABA |
 | `scripts/meta_smoke.py` | smoke test de credenciales + helpers `read_env`/`graph` |
 | `scripts/demo_conversation.py` | conversación simulada offline (provider console) |
-| `scripts/seed_demo.py` | `sembrar` `estado` `limpiar` datos de demo en la base real |
+| `scripts/seed_demo.py` | `sembrar` `yo` `estado` `limpiar` `limpiar-yo` datos de prueba en la base real |
 
 Subagentes en `.claude/agents/`: `vm-prod` (operar la VM) y `meta-api` (Graph API).
 Delega en ellos el trabajo mecánico para no quemar contexto de la sesión principal.
