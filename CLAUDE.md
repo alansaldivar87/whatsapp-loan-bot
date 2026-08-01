@@ -58,7 +58,7 @@ código y comandos de desarrollo). Léelas antes de tocar producción o la API d
 | `scripts/vm_ops.py` | `ps` `logs` `db` `deploy` `reminders` `capturar` en la VM |
 | `scripts/meta_ops.py` | `token` `numero` `webhook` `enviar` contra Graph API |
 | `scripts/meta_templates.py` | crear/listar/borrar plantillas de la WABA |
-| `scripts/meta_smoke.py` | smoke test de credenciales + helpers `read_env`/`graph` |
+| `scripts/meta_smoke.py` | credenciales + helpers `read_env`/`graph`. **Ojo: ENVÍA** la plantilla `hello_world` al admin; el nombre "smoke test" engaña |
 | `scripts/demo_conversation.py` | conversación simulada offline (provider console) |
 | `scripts/seed_demo.py` | `sembrar` `yo` `estado` `limpiar` `limpiar-yo` datos de prueba en la base real |
 

@@ -344,9 +344,16 @@ aprueba pagos y arreglos. Los clientes únicamente ven **su propia** informació
 otro número recibe una respuesta cortés y nada más.
 
 **¿Hay algún riesgo con WhatsApp?**
-No. El bot usa el canal **oficial** de WhatsApp para empresas (el de Meta), así que no
-hay riesgo de bloqueo por usar herramientas "hechizas". Tu línea personal no se toca
-para nada — el bot tiene su propio número.
+Sí, y hay que decirlo claro. El bot usa el canal **oficial** de Meta, así que no corres el
+riesgo de las herramientas "hechizas", y tu línea personal no se toca (el bot tiene su
+propio número). Pero la política de mensajería de WhatsApp Business, en su sección 4,
+prohíbe expresamente la **cobranza de deuda** y el préstamo entre particulares, y aclara
+que la prohibición aplica sin importar qué licencias tenga el negocio. Un cierre de cuenta
+puede ser sin aviso y sin recuperación.
+
+Es una decisión de negocio, no un detalle técnico. Está explicada a fondo —con la cita
+textual, el alcance real y las opciones— en [docs/ARRANQUE-GERARDO.md](docs/ARRANQUE-GERARDO.md),
+sección 5. Léela antes de invertir en el número real.
 
 ---
 
