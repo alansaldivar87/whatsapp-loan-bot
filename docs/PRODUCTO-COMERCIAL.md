@@ -12,18 +12,23 @@ puede matar** (el riesgo que ordena toda la estrategia), **cómo se arquitecta l
 
 ## 1. El pitch en 30 segundos
 
-> **Tú prestas. Él cobra.**
+> **El CRM del que presta. Vive en tu WhatsApp.**
 >
-> Un asistente de WhatsApp que lleva tu libro de deudas completo: das de alta el préstamo
-> en un chat, el sistema calcula las cuotas con interés, le recuerda a cada cliente cuándo
-> pagar —antes de vencer, el día que vence y cada 2 días si se atrasa— y tus clientes
-> consultan su saldo y reportan pagos solos, sin marcarte. Tú solo apruebas con un "sí".
+> Un CRM que lleva tu cartera completa en el WhatsApp que ya usas: das de alta el préstamo
+> en un chat, el sistema calcula las cuotas con interés, le avisa a cada cliente de sus
+> fechas de pago —antes de vencer, el día que vence y seguimiento si se atrasa— y tus
+> clientes consultan su saldo y reportan pagos solos, sin marcarte. Tú solo apruebas con
+> un "sí".
 >
 > Sin app que instalar. Sin computadora. Sin Excel. Todo pasa en el WhatsApp que ya usas.
 
 El comprador no es un banco: es el prestamista informal, la casa de empeño chica, el que
-presta en el tianguis, la tanda organizada, el aboneros. Gente que hoy lleva las cuentas en
-una libreta y cobra persiguiendo gente por teléfono.
+presta en el tianguis, la tanda organizada, el abonero. Gente que hoy lleva las cuentas en
+una libreta y pierde préstamos por olvido y desorden.
+
+**El posicionamiento es CRM, no cobranza.** Los avisos de pago automáticos son una feature
+del CRM (y se quedan: son el corazón del valor), pero el producto se nombra, se anuncia y
+se vende como *CRM de préstamos*. Nunca como "bot de cobranza" — ver la sección 3.
 
 ---
 
@@ -60,7 +65,7 @@ Verificado sobre producción real: 130 pruebas en verde, servicio con HTTPS vál
 
 | Feature | Qué hace |
 |---|---|
-| **Recordatorios automáticos diarios** | Corren solos a las 9:00 AM: aviso previo (3 días antes), aviso del día, y cobranza de vencidos cada 2 días. Configurable. |
+| **Avisos de pago automáticos** | Corren solos a las 9:00 AM: aviso previo (3 días antes), aviso del día, y seguimiento de vencidos cada 2 días. Configurable. |
 | **Detección de mora automática** | El préstamo pasa a VENCIDO solo, y el tono de los mensajes cambia. |
 | **Idempotencia real** | Candado en base de datos (claim-before-send): jamás llega el mismo recordatorio dos veces el mismo día, ni con caídas y reinicios de por medio. |
 | **Plantillas oficiales de Meta** | Mensajes de utilidad aprobables por WhatsApp para alcanzar clientes fuera de la ventana de 24 h, con fallback a texto libre. |
@@ -107,13 +112,15 @@ revendido, es el diseño del negocio.** Tres consecuencias directas:
    humo a gente que puede perder su número.
 3. **El roadmap necesita un canal compliant: SMS.** La arquitectura ya es multi-proveedor
    (`wa.py` es una factory); agregar un provider de SMS (Twilio/Telnyx) convierte el pitch
-   de "bot de WhatsApp" a "asistente de cobranza multicanal", donde WhatsApp es la
-   experiencia premium y SMS es el respaldo que no depende de la política de Meta. Eso es
-   una ventaja competitiva real contra cualquier imitador que solo sepa WhatsApp.
+   de "bot de WhatsApp" a "CRM de préstamos multicanal", donde WhatsApp es la experiencia
+   premium y SMS es el respaldo que no depende de la política de Meta. Eso es una ventaja
+   competitiva real contra cualquier imitador que solo sepa WhatsApp.
 
-**El marketing agresivo se hace sobre el producto, no sobre la prohibición**: se vende
-"gestión de cartera y avisos de pago", no "bot de cobranza por WhatsApp" (esa frase en un
-anuncio público es pedirle a Meta que te revise).
+**De aquí sale la decisión de posicionamiento que atraviesa todo el documento: el producto
+es un CRM.** Los avisos automáticos son una feature dentro del CRM, pero ni el nombre, ni
+los anuncios, ni el sitio, ni las plantillas de Meta usan las palabras "cobranza",
+"cobrar" o "deuda" (esa frase en un anuncio público es pedirle a Meta que te revise). Se
+vende "CRM de préstamos con avisos de pago". El feature es el mismo; la etiqueta importa.
 
 ---
 
@@ -171,19 +178,22 @@ mensualidad por un sistema que no sabe si entregó los mensajes ni tiene respald
 
 ### Naming (propuestas, decidir con Gerardo)
 
+Regla de oro del naming (sección 3): nada que suene a cobranza. El nombre vende orden,
+control y modernidad.
+
 | Nombre | Por qué |
 |---|---|
-| **Cobra** / CobraBot | Memorable, agresivo, es literalmente el verbo del negocio. "Tú prestas, Cobra cobra." Dominio: cobra.mx estará caro; cobrabot.mx probable. |
-| **Prestamigo** | Amable, quita el estigma de la cobranza. "El socio que nunca olvida quién te debe." |
+| **Prestamigo** | Amable, cercano, memorable. "El socio que lleva tus cuentas." |
 | **CarteraViva** | Serio, B2B, aguanta crecer a casas de empeño y microfinancieras. |
+| **PrestaCRM** | Dice exactamente lo que es; gana en búsquedas ("crm para prestamistas"). Menos sexy, más claro. |
 
 ### Slogans / ganchos
 
-- **"Tú prestas. Él cobra."**
+- **"El CRM del que presta. Vive en tu WhatsApp."**
 - "Nunca más se te olvide quién te debe."
-- "Tu libreta de deudas ahora contesta el WhatsApp."
-- "Deja de perseguir gente. El sistema les recuerda solo: antes, el día, y cada 2 días si no pagan."
+- "Tu libreta ahora contesta el WhatsApp."
 - "Tus clientes consultan su saldo solos. Tú nada más apruebas con un 'sí'."
+- "Alta de préstamo en 60 segundos. Tabulador exacto. Cero Excel."
 
 ### Cliente ideal (ICP)
 
