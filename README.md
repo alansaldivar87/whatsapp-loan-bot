@@ -104,3 +104,7 @@ The command engine and localized replies live in `app/src/loanbot/`. Providers s
 - [Business number setup](docs/BUSINESS-NUMBER.md)
 - [Operator scripts](scripts/README.md)
 - [Public release work plan](docs/PUBLIC-RELEASE-PLAN.md)
+
+## License
+
+You can use, modify, and redistribute this project under the [MIT License](LICENSE).
