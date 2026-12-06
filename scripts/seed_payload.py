@@ -1,35 +1,15 @@
 #!/usr/bin/env python3
-"""Datos de prueba, ejecutado DENTRO del contenedor del app.
+"""Manage tagged demonstration records inside the app container.
 
-No se corre a mano: lo entrega `scripts/seed_demo.py`, que lo copia al
-contenedor y lo ejecuta con el intérprete del app (donde `loanbot` importa y la
-conexión a Postgres ya está configurada).
-
-Dos sembrados independientes, cada uno con su propia marca:
-
-* ``SEED_DEMO``  — 5 clientes ficticios con toda la casuística de la cartera.
-* ``PRUEBA_ADMIN`` — el propio admin dado de alta como deudor, para probar el
-  lado cliente desde su celular real (con ``probar`` en WhatsApp).
-
-Garantías de seguridad, porque esto escribe en la base de producción:
-
-1. Cada fila sembrada lleva la marca en ``notes`` — tanto en el `customer` como
-   en el `loan`. La app nunca escribe ese campo. El borrado filtra préstamos por
-   ``loan.notes``, así que si el cliente marcado llegara a tener un préstamo
-   real, ese préstamo no se toca (y el cliente tampoco se borra).
-2. Los teléfonos de la demo usan el rango ficticio +1 (555) 555-01XX, reservado
-   por el NANP y jamás asignado a una persona. Si el escaneo diario intentara
-   escribirles, Meta rechaza el envío y nadie recibe nada. La excepción es
-   ``PRUEBA_ADMIN``: ese sí es un número real, y es a propósito — es el del
-   admin, que ya recibe mensajes del bot.
+The portfolio uses fictional North American 555-01xx numbers. The separate
+self-preview uses the first explicitly configured admin phone. Both operations
+keep their historical database markers so a newer tool can clean up older demos.
 """
 
 from __future__ import annotations
 
 import sys
-from datetime import timedelta
-
-from sqlmodel import Session, select
+from datetime import UTC, date, datetime, time, timedelta
 
 from loanbot import crud
 from loanbot.amortization import loan_schedule
@@ -38,6 +18,7 @@ from loanbot.db import engine
 from loanbot.models import (
     ApprovalStatus,
     Arrangement,
+    ConvState,
     Customer,
     Loan,
     LoanStatus,
@@ -47,331 +28,223 @@ from loanbot.models import (
 )
 from loanbot.phones import to_e164
 from loanbot.reminders import plan_reminders, today_in_tz
+from sqlmodel import Session, col, select
 
-MARCA_DEMO = "SEED_DEMO"
-MARCA_YO = "PRUEBA_ADMIN"
+DEMO_MARKER = "SEED_DEMO"
+SELF_MARKER = "PRUEBA_ADMIN"
 
-
-def _clientes(session: Session, marca: str) -> list[Customer]:
-    rows = session.exec(
-        select(Customer).where(Customer.notes == marca).order_by(Customer.id)  # type: ignore[arg-type]
-    ).all()
-    return list(rows)
-
-
-def _prestamos(session: Session, marca: str) -> list[Loan]:
-    """Filtra por la marca del préstamo, no por su dueño: así un cliente marcado
-    que además tenga un préstamo real conserva ese préstamo intacto."""
-    rows = session.exec(
-        select(Loan).where(Loan.notes == marca).order_by(Loan.id)  # type: ignore[arg-type]
-    ).all()
-    return list(rows)
+# 202-555-0110 through 202-555-0114 fall in the reserved fictional-number block.
+DEMO_PHONES = tuple(f"+120255501{n:02d}" for n in range(10, 15))
+FREQUENCIES = {
+    PaymentFrequency.UNICO: "single payment",
+    PaymentFrequency.SEMANAL: "weekly",
+    PaymentFrequency.QUINCENAL: "every 15 days",
+    PaymentFrequency.MENSUAL: "monthly",
+}
 
 
-def _cliente(session: Session, nombre: str, telefono: str, marca: str) -> Customer:
-    cliente = crud.get_or_create_customer(session, nombre, telefono)
-    cliente.notes = marca  # la marca es lo único que hace reversible este sembrado
-    session.add(cliente)
+def _customers(session: Session, marker: str) -> list[Customer]:
+    return list(session.exec(
+        select(Customer).where(Customer.notes == marker).order_by(col(Customer.id))
+    ).all())
+
+
+def _loans(session: Session, marker: str) -> list[Loan]:
+    return list(session.exec(
+        select(Loan).where(Loan.notes == marker).order_by(col(Loan.id))
+    ).all())
+
+
+def _new_loan(
+    session: Session, name: str, phone: str, marker: str, principal: float, due: date,
+    *, rate: float, installments: int = 1, frequency: PaymentFrequency = PaymentFrequency.UNICO,
+    status: LoanStatus = LoanStatus.ACTIVE,
+) -> Loan:
+    customer = Customer(name=name, phone_e164=phone, notes=marker)
+    session.add(customer)
+    session.flush()
+    assert customer.id is not None
+    loan = Loan(
+        customer_id=customer.id, principal=principal, due_date=due, notes=marker,
+        interest_rate=rate, installments=installments, frequency=frequency, status=status,
+    )
+    session.add(loan)
+    session.flush()
+    return loan
+
+
+def _finish_seed(session: Session, loans: list[Loan], today: date) -> None:
+    """Claim today's demo reminders in the same transaction as their new loans."""
+    ids = {loan.id for loan in loans}
+    count = 0
+    for reminder in plan_reminders(session, get_settings(), today):
+        if reminder.loan_id in ids:
+            session.add(ReminderLog(
+                loan_id=reminder.loan_id, kind=reminder.kind, sent_on=today, message=reminder.text,
+            ))
+            count += 1
     session.commit()
-    session.refresh(cliente)
-    return cliente
+    print(f"Created {len(loans)} demo loan(s). Suppressed {count} reminder(s) for today.")
 
 
-def _marcar(session: Session, prestamo: Loan, marca: str) -> Loan:
-    prestamo.notes = marca
-    session.add(prestamo)
-    session.commit()
-    session.refresh(prestamo)
-    return prestamo
-
-
-def _silenciar_hoy(session: Session, ids: list[int]) -> int:
-    """Reclama la fila de auditoría de los recordatorios que hoy tocarían a estos
-    préstamos, con la misma función que usa el runner: ese (loan, kind, sent_on)
-    es exactamente el candado de idempotencia, así que el escaneo no envía nada."""
-    settings = get_settings()
-    hoy = today_in_tz(settings)
-    silenciados = 0
-    for p in plan_reminders(session, settings, hoy):
-        if p.loan_id in ids and crud.record_reminder(
-            session, p.loan_id, p.kind, hoy, p.text
-        ):
-            silenciados += 1
-    return silenciados
-
-
-def sembrar(session: Session) -> int:
-    previos = _clientes(session, MARCA_DEMO)
-    if previos:
-        print(f"[!] Ya hay {len(previos)} cliente(s) de demo sembrados. "
-              "Corre 'limpiar' antes de volver a sembrar.")
+def seed(session: Session) -> int:
+    if _customers(session, DEMO_MARKER) or _loans(session, DEMO_MARKER):
+        print("Demo records already exist. Run 'clean' before seeding again.")
+        return 2
+    if any(crud.find_customer_by_phone(session, phone) is not None for phone in DEMO_PHONES):
+        print("A demo number already belongs to a customer. The seed was canceled.")
         return 2
 
     settings = get_settings()
-    hoy = today_in_tz(settings)
-    tasa = settings.default_interest_rate
-    creados: list[int] = []
-
-    # 1) A plazos, primer abono en 3 días -> dispara el recordatorio PREVIO y luce
-    #    el tabulador completo (4 cuotas quincenales).
-    lucia = _cliente(session, "Lucía Herrera (demo)", "+12025550121", MARCA_DEMO)
-    assert lucia.id is not None
-    p1 = crud.create_loan(
-        session, lucia.id, 6000.0, hoy + timedelta(days=3),
-        interest_rate=tasa, installments=4, frequency=PaymentFrequency.QUINCENAL,
+    today = today_in_tz(settings)
+    rate = settings.default_interest_rate
+    planned = _new_loan(
+        session, "Demo Installments", DEMO_PHONES[0], DEMO_MARKER, 6000, today + timedelta(days=3),
+        rate=rate, installments=4, frequency=PaymentFrequency.QUINCENAL,
     )
-
-    # 2) Cartera vencida: venció hace 12 días, con un convenio propuesto por el
-    #    cliente esperando el visto bueno del super admin.
-    ramon = _cliente(session, "Ramón Ortega (demo)", "+12025550122", MARCA_DEMO)
-    assert ramon.id is not None
-    p2 = crud.create_loan(
-        session, ramon.id, 2500.0, hoy - timedelta(days=12),
-        interest_rate=tasa, installments=1, frequency=PaymentFrequency.UNICO,
-        status=LoanStatus.OVERDUE,
+    overdue = _new_loan(
+        session, "Demo Overdue", DEMO_PHONES[1], DEMO_MARKER, 2500, today - timedelta(days=12),
+        rate=rate, status=LoanStatus.OVERDUE,
     )
-    assert p2.id is not None
-    crud.create_arrangement(
-        session, p2.id, hoy + timedelta(days=7), ramon.phone_e164,
-        note="Pide una semana más (demo)",
+    assert overdue.id is not None
+    session.add(Arrangement(
+        loan_id=overdue.id, proposed_due_date=today + timedelta(days=7),
+        reported_by=DEMO_PHONES[1], note="Demo request for one more week",
+    ))
+    partial = _new_loan(
+        session, "Demo Partial Payment", DEMO_PHONES[2], DEMO_MARKER, 4000,
+        today + timedelta(days=10), rate=rate, installments=3, frequency=PaymentFrequency.MENSUAL,
     )
-
-    # 3) Abono parcial YA aprobado: el saldo bajó y el próximo recordatorio
-    #    apunta a la cuota 2, no a la 1.
-    beatriz = _cliente(session, "Beatriz Solís (demo)", "+12025550123", MARCA_DEMO)
-    assert beatriz.id is not None
-    p3 = crud.create_loan(
-        session, beatriz.id, 4000.0, hoy + timedelta(days=10),
-        interest_rate=tasa, installments=3, frequency=PaymentFrequency.MENSUAL,
+    assert partial.id is not None
+    decided_at = datetime.combine(today, time.min, UTC)
+    session.add(Payment(
+        loan_id=partial.id, amount=loan_schedule(partial)[0].amount, reported_by=DEMO_PHONES[2],
+        status=ApprovalStatus.APPROVED, decided_at=decided_at, note="Demo first installment",
+    ))
+    pending = _new_loan(
+        session, "Demo Pending Payment", DEMO_PHONES[3], DEMO_MARKER, 1800,
+        today + timedelta(days=5), rate=0,
     )
-    assert p3.id is not None
-    # El monto exacto de la cuota 1 sale del tabulador, no de aritmética a mano:
-    # así `next_unpaid` avanza limpio a la cuota 2 sin centavos colgando.
-    abono = crud.create_payment(
-        session, p3.id, loan_schedule(p3)[0].amount, beatriz.phone_e164,
-        note="Primera mensualidad (demo)",
+    assert pending.id is not None
+    session.add(Payment(
+        loan_id=pending.id, amount=1800, reported_by=DEMO_PHONES[3], note="Demo payment report",
+    ))
+    closed = _new_loan(
+        session, "Demo Paid in Full", DEMO_PHONES[4], DEMO_MARKER, 900, today - timedelta(days=20),
+        rate=0, status=LoanStatus.PAID,
     )
-    assert abono.id is not None
-    crud.decide_payment(session, abono.id, ApprovalStatus.APPROVED)
-
-    # 4) Pago reportado por el cliente y PENDIENTE: es lo que sale en 'pendientes'
-    #    y lo que el super admin aprueba o rechaza.
-    ernesto = _cliente(session, "Ernesto Vidal (demo)", "+12025550124", MARCA_DEMO)
-    assert ernesto.id is not None
-    p4 = crud.create_loan(
-        session, ernesto.id, 1800.0, hoy + timedelta(days=5),
-        interest_rate=0.0, installments=1, frequency=PaymentFrequency.UNICO,
-    )
-    assert p4.id is not None
-    crud.create_payment(
-        session, p4.id, 1800.0, ernesto.phone_e164,
-        note="Depósito reportado por el cliente (demo)",
-    )
-
-    # 5) Historial: préstamo liquidado, para que 'estado' no se vea vacío de pasado.
-    sofia = _cliente(session, "Sofía Navarro (demo)", "+12025550125", MARCA_DEMO)
-    assert sofia.id is not None
-    p5 = crud.create_loan(
-        session, sofia.id, 900.0, hoy - timedelta(days=20),
-        interest_rate=0.0, installments=1, frequency=PaymentFrequency.UNICO,
-        status=LoanStatus.PAID,
-    )
-    assert p5.id is not None
-    liquidado = crud.create_payment(
-        session, p5.id, 900.0, sofia.phone_e164, note="Liquidado (demo)",
-    )
-    assert liquidado.id is not None
-    crud.decide_payment(session, liquidado.id, ApprovalStatus.APPROVED)
-
-    for prestamo in (p1, p2, p3, p4, p5):
-        _marcar(session, prestamo, MARCA_DEMO)
-        assert prestamo.id is not None
-        creados.append(prestamo.id)
-
-    silenciados = _silenciar_hoy(session, creados)
-
-    print(f"[OK] Sembrados 5 clientes y {len(creados)} préstamos "
-          f"(ids {creados[0]}-{creados[-1]}).")
-    print(f"     Recordatorios de hoy neutralizados: {silenciados}.")
+    assert closed.id is not None
+    session.add(Payment(
+        loan_id=closed.id, amount=900, reported_by=DEMO_PHONES[4], status=ApprovalStatus.APPROVED,
+        decided_at=decided_at, note="Demo final payment",
+    ))
+    _finish_seed(session, [planned, overdue, partial, pending, closed], today)
     return 0
 
 
-def yo(session: Session) -> int:
-    """Da de alta al admin como deudor, para que pruebe el lado cliente con
-    'probar' desde su propio WhatsApp. Sin un préstamo ACTIVE el modo cliente
-    solo sabe contestar "no tienes ningún préstamo pendiente", así que aquí va
-    uno completo: 3 cuotas quincenales con el interés de la casa."""
-    previos = _clientes(session, MARCA_YO)
-    if previos:
-        c = previos[0]
-        print(f"[!] El admin ya está dado de alta como deudor: #{c.id} {c.name} "
-              f"{c.phone_e164}. Corre 'limpiar-yo' antes de volver a darlo de alta.")
+def seed_self(session: Session) -> int:
+    if _customers(session, SELF_MARKER) or _loans(session, SELF_MARKER):
+        print("The admin preview already exists. Run 'clean-self' to remove it.")
         return 2
-
     settings = get_settings()
-    crudo = settings.admin_phones[0] if settings.admin_phones else ""
-    if not crudo:
-        print("[X] ADMIN_PHONES está vacío en el .env del servidor: no sé a quién "
-              "dar de alta.")
+    if not settings.admin_phones:
+        print("Set ADMIN_PHONES to choose the admin for borrower preview.")
         return 1
-    # El match del webhook es igualdad de cadena contra el E.164 canónico, así que
-    # el teléfono tiene que pasar por el MISMO normalizador o 'probar' no lo halla.
-    telefono = to_e164(crudo, settings.default_country)
-    if telefono is None:
-        print(f"[X] No pude normalizar el teléfono del admin ({crudo!r}) a E.164.")
+    phone = to_e164(settings.admin_phones[0], settings.default_country)
+    if phone is None:
+        print("The first ADMIN_PHONES entry is not a valid phone number.")
         return 1
-
-    existente = crud.find_customer_by_phone(session, telefono)
-    if existente is not None:
-        # Llegó aquí sin la marca: es una fila real (o de otro sembrado). No la toco.
-        print(f"[!] Ya existe un cliente con ese teléfono: #{existente.id} "
-              f"{existente.name} (notes={existente.notes!r}). No lo modifico.")
+    if crud.find_customer_by_phone(session, phone) is not None:
+        print("The admin already has a customer record. The preview was canceled.")
         return 2
 
-    hoy = today_in_tz(settings)
-    cliente = _cliente(session, "Prueba (admin como deudor)", telefono, MARCA_YO)
-    assert cliente.id is not None
-    prestamo = crud.create_loan(
-        session, cliente.id, 3000.0, hoy + timedelta(days=5),
-        interest_rate=settings.default_interest_rate, installments=3,
-        frequency=PaymentFrequency.QUINCENAL,
+    today = today_in_tz(settings)
+    loan = _new_loan(
+        session, "Demo Admin Preview", phone, SELF_MARKER, 3000, today + timedelta(days=5),
+        rate=settings.default_interest_rate, installments=3, frequency=PaymentFrequency.QUINCENAL,
     )
-    _marcar(session, prestamo, MARCA_YO)
-    assert prestamo.id is not None
-
-    silenciados = _silenciar_hoy(session, [prestamo.id])
-    cuota = loan_schedule(prestamo)[0]
-
-    print(f"[OK] Admin dado de alta como deudor: cliente #{cliente.id} "
-          f"{telefono}, préstamo #{prestamo.id}.")
-    print(f"     $3,000 al {settings.default_interest_rate:g}% en 3 cuotas "
-          f"quincenales de ${cuota.amount:,.2f}; la 1ª vence {cuota.due}.")
-    print(f"     Recordatorios de hoy neutralizados: {silenciados}.")
-    print("     Desde tu WhatsApp: 'salir' (por si hay un flujo abierto), luego "
-          "'probar' para entrar en modo cliente, y 'salir' para volver a admin.")
+    _finish_seed(session, [loan], today)
+    first = loan_schedule(loan)[0]
+    print(f"Loan #{loan.id}, 3 payments every 15 days. First payment: ${first.amount:,.2f} "
+          f"MXN on {first.due}.")
+    print("Use 'preview' to open the borrower menu and 'exit' to return to the lender menu.")
     return 0
 
 
-def _resumen(session: Session, marca: str, titulo: str) -> None:
-    clientes = _clientes(session, marca)
-    prestamos = _prestamos(session, marca)
-    if not clientes and not prestamos:
-        print(f"{titulo}: nada sembrado.")
-        return
-    ids = [p.id for p in prestamos if p.id is not None]
-    pagos = list(session.exec(
-        select(Payment).where(Payment.loan_id.in_(ids)).order_by(Payment.id)  # type: ignore[attr-defined,arg-type]
-    ).all()) if ids else []
-    convenios = list(session.exec(
-        select(Arrangement).where(Arrangement.loan_id.in_(ids))  # type: ignore[attr-defined]
-        .order_by(Arrangement.id)  # type: ignore[arg-type]
-    ).all()) if ids else []
-    recordatorios = list(session.exec(
-        select(ReminderLog).where(ReminderLog.loan_id.in_(ids))  # type: ignore[attr-defined]
-        .order_by(ReminderLog.id)  # type: ignore[arg-type]
-    ).all()) if ids else []
-
-    por_cliente = {c.id: c for c in clientes}
-    print(f"{titulo}: clientes {len(clientes)} | préstamos {len(prestamos)} | "
-          f"pagos {len(pagos)} | convenios {len(convenios)} | "
-          f"recordatorios {len(recordatorios)}")
-    print("-" * 78)
-    for p in prestamos:
-        c = por_cliente.get(p.customer_id)
-        nombre = c.name if c else "?"
-        telefono = c.phone_e164 if c else "?"
-        print(f"  #{p.id:<3} {nombre:<26} {telefono:<14} "
-              f"${p.principal:>9,.2f}  {p.installments}x {p.frequency.value:<9} "
-              f"vence {p.due_date}  {p.status.value}")
-    for pago in pagos:
-        print(f"  pago p{pago.id} → préstamo #{pago.loan_id}  "
-              f"${pago.amount:,.2f}  {pago.status.value}")
-    for conv in convenios:
-        print(f"  convenio c{conv.id} → préstamo #{conv.loan_id}  "
-              f"nueva fecha {conv.proposed_due_date}  {conv.status.value}")
+def _summary(session: Session, marker: str, title: str) -> None:
+    customers = _customers(session, marker)
+    loans = _loans(session, marker)
+    ids = [loan.id for loan in loans if loan.id is not None]
+    payments = session.exec(
+        select(Payment).where(col(Payment.loan_id).in_(ids)).order_by(col(Payment.id))
+    ).all()
+    arrangements = session.exec(
+        select(Arrangement).where(col(Arrangement.loan_id).in_(ids)).order_by(col(Arrangement.id))
+    ).all()
+    reminders = session.exec(select(ReminderLog.id).where(col(ReminderLog.loan_id).in_(ids))).all()
+    print(f"{title}: {len(customers)} customers, {len(loans)} loans, {len(payments)} payments, "
+          f"{len(arrangements)} arrangements, {len(reminders)} reminders.")
+    for loan in loans:
+        print(f"  Loan #{loan.id}, ${loan.principal:,.2f} MXN, {loan.installments} payment(s), "
+              f"{FREQUENCIES[loan.frequency]}, due {loan.due_date}, {loan.status.value}.")
+    for payment in payments:
+        print(f"  Payment p{payment.id} on loan #{payment.loan_id}, ${payment.amount:,.2f} MXN, "
+              f"{payment.status.value}.")
+    for change in arrangements:
+        print(f"  Arrangement a{change.id} on loan #{change.loan_id}, proposed "
+              f"{change.proposed_due_date}, {change.status.value}.")
 
 
-def estado(session: Session) -> int:
-    _resumen(session, MARCA_DEMO, "Demo (SEED_DEMO)")
-    print()
-    _resumen(session, MARCA_YO, "Admin como deudor (PRUEBA_ADMIN)")
+def status(session: Session) -> int:
+    _summary(session, DEMO_MARKER, "Demo portfolio")
+    _summary(session, SELF_MARKER, "Admin borrower preview")
     return 0
 
 
-def _limpiar(session: Session, marca: str) -> int:
-    clientes = _clientes(session, marca)
-    prestamos = _prestamos(session, marca)
-    if not clientes and not prestamos:
-        print(f"No hay nada marcado {marca} que borrar.")
-        return 0
-    ids = [p.id for p in prestamos if p.id is not None]
-
-    borrados = {"pagos": 0, "convenios": 0, "recordatorios": 0,
-                "prestamos": 0, "clientes": 0}
-    # Los modelos no declaran relationships, así que el unit of work de SQLAlchemy no
-    # deduce el orden de las llaves foráneas: hay que hacer flush entre cada nivel o
-    # intenta borrar el customer antes que su loan y Postgres lo rechaza.
-    if ids:
-        for modelo, clave in ((Payment, "pagos"), (Arrangement, "convenios"),
-                              (ReminderLog, "recordatorios")):
-            filas = session.exec(
-                select(modelo).where(modelo.loan_id.in_(ids))  # type: ignore[attr-defined]
-            ).all()
-            for fila in filas:
-                session.delete(fila)
-                borrados[clave] += 1
-        session.flush()
-        for prestamo in prestamos:
-            session.delete(prestamo)
-            borrados["prestamos"] += 1
-        session.flush()
-
-    conservados: list[str] = []
-    for cliente in clientes:
-        # Un préstamo sin marca colgando del cliente es un préstamo REAL: en ese caso
-        # el cliente se queda (solo le quitamos la marca) para no perder su historia.
-        restantes = session.exec(
-            select(Loan).where(Loan.customer_id == cliente.id)
-        ).all()
-        if restantes:
-            cliente.notes = None
-            session.add(cliente)
-            conservados.append(f"#{cliente.id} {cliente.name}")
-            continue
-        crud.clear_state(session, cliente.phone_e164)  # por si quedó en modo cliente
-        session.delete(cliente)
-        borrados["clientes"] += 1
+def clean(session: Session, marker: str) -> int:
+    customers = _customers(session, marker)
+    loans = _loans(session, marker)
+    ids = [loan.id for loan in loans if loan.id is not None]
+    # Explicit flushes respect foreign-key order on Postgres.
+    for model in (Payment, Arrangement, ReminderLog):
+        for dependent in session.exec(select(model).where(col(model.loan_id).in_(ids))).all():
+            session.delete(dependent)
+    session.flush()
+    for loan in loans:
+        session.delete(loan)
+    session.flush()
+    retained = 0
+    for customer in customers:
+        other = session.exec(select(Loan.id).where(Loan.customer_id == customer.id)).first()
+        if other is not None:
+            customer.notes = None
+            session.add(customer)
+            retained += 1
+        else:
+            state = session.get(ConvState, customer.phone_e164)
+            if state is not None:
+                session.delete(state)
+            session.delete(customer)
     session.commit()
-
-    print("[OK] Borrado: " + ", ".join(f"{v} {k}" for k, v in borrados.items()))
-    if conservados:
-        print("[!] Conservé estos clientes porque tienen préstamos NO marcados "
-              "(reales): " + ", ".join(conservados))
+    print(f"Removed {len(loans)} tagged loan(s) and {len(customers) - retained} demo customer(s).")
+    if retained:
+        print(f"Preserved {retained} customer(s) with untagged loans.")
     return 0
-
-
-def limpiar(session: Session) -> int:
-    return _limpiar(session, MARCA_DEMO)
-
-
-def limpiar_yo(session: Session) -> int:
-    return _limpiar(session, MARCA_YO)
 
 
 def main() -> int:
-    accion = sys.argv[1] if len(sys.argv) > 1 else "estado"
-    acciones = {
-        "sembrar": sembrar,
-        "yo": yo,
-        "estado": estado,
-        "limpiar": limpiar,
-        "limpiar-yo": limpiar_yo,
-    }
-    if accion not in acciones:
-        print(f"Acción desconocida: {accion} (usa {'|'.join(acciones)})")
-        return 1
+    action = sys.argv[1] if len(sys.argv) > 1 else "status"
+    aliases = {"sembrar": "seed", "yo": "self", "estado": "status",
+               "limpiar": "clean", "limpiar-yo": "clean-self"}
+    action = aliases.get(action, action)
     with Session(engine) as session:
-        return acciones[accion](session)
+        if action in {"clean", "clean-self"}:
+            return clean(session, SELF_MARKER if action == "clean-self" else DEMO_MARKER)
+        command = {"seed": seed, "self": seed_self, "status": status}.get(action)
+        if command is None:
+            print("Choose seed, self, status, clean, or clean-self.")
+            return 1
+        return command(session)
 
 
 if __name__ == "__main__":

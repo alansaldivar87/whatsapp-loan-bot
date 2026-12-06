@@ -1,7 +1,7 @@
 """Phone-number normalization.
 
-WhatsApp identifies users by a JID like ``5212001234567@s.whatsapp.net``. We normalize
-everything to canonical E.164 (``+522001234567``) so admin matching and customer storage
+WhatsApp identifies users by a JID like ``<digits>@s.whatsapp.net``. We normalize
+each sender to canonical E.164 so admin matching and customer storage
 are consistent.
 
 Mexican quirk: WhatsApp mobile JIDs often carry a legacy ``1`` right after the country
@@ -15,7 +15,7 @@ import phonenumbers
 
 
 def to_e164(raw: str, default_region: str = "MX") -> str | None:
-    """Return canonical E.164 (e.g. ``+522001234567``) or ``None`` if not a valid number."""
+    """Return canonical E.164 (e.g. ``+12025550101``) or ``None`` if not a valid number."""
     candidates = [raw]
     digits = "".join(ch for ch in raw if ch.isdigit())
     # MX legacy-mobile form: 52 + 1 + 10 digits -> retry without the inserted 1.

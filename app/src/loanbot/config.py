@@ -13,6 +13,8 @@ from typing import Annotated
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from loanbot.messages import Language, Messages, messages_for
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -51,7 +53,7 @@ class Settings(BaseSettings):
     # 24h service window Meta only delivers templates (free-form fails with 131047),
     # so when the provider is "meta" every reminder goes out as one of these.
     # Names must match approved templates on the WABA (create them with
-    # `python scripts/meta_templates.py create`). Language: es_MX.
+    # `python scripts/meta_templates.py create`). Language variants are selected by BOT_LANGUAGE.
     meta_template_pre_due: str = "recordatorio_previo"
     meta_template_due: str = "recordatorio_hoy"
     meta_template_overdue: str = "recordatorio_vencido"
@@ -72,7 +74,7 @@ class Settings(BaseSettings):
     webhook_token: str = ""
 
     # --- Authorization ---
-    # Phone numbers (E.164, e.g. +522001234567) allowed to operate the bot.
+    # Phone numbers (E.164, e.g. +12025550100) allowed to operate the bot.
     # NoDecode disables pydantic-settings' default JSON parsing of this list so our
     # comma-separated-string validator below can run instead.
     admin_phones: Annotated[list[str], NoDecode] = Field(default_factory=list)
@@ -86,13 +88,19 @@ class Settings(BaseSettings):
     admin_token: str = ""
 
     # --- Localization / reminders / lending defaults ---
+    bot_language: Language = "en_US"
+
+    @property
+    def messages(self) -> Messages:
+        return messages_for(self.bot_language)
+
     timezone: str = "America/Mexico_City"
-    default_country: str = "MX"  # used to parse local numbers like "2001234567"
+    default_country: str = "MX"  # used to parse national-format numbers
     pre_due_days: int = 3        # remind this many days before due date
     overdue_every_days: int = 2  # re-remind overdue loans every N days
     send_hour: int = 9           # local hour for the daily reminder scan
-    # Simple-interest % offered by default when registering a loan ("al 10%").
-    # Renegotiable per loan at capture time or later (admin command `interes`).
+    # Simple interest percentage offered when registering a loan.
+    # Renegotiable per loan at capture time or later (admin command `interest`).
     default_interest_rate: float = 10.0
 
     @field_validator("admin_phones", "super_admin_phones", mode="before")

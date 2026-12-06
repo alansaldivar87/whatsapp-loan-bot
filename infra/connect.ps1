@@ -2,7 +2,7 @@
 # Run AFTER `docker compose up -d` and once Evolution is healthy.
 #
 #   pwsh ./infra/connect.ps1                      # QR pairing (default)
-#   pwsh ./infra/connect.ps1 -Number 5212001234567 # pairing-code (no camera needed)
+#   pwsh ./infra/connect.ps1 -Number 12025550100 # pairing-code (no camera needed)
 #
 # Reads EVOLUTION_API_KEY / EVOLUTION_INSTANCE / EVOLUTION_BASE_URL from .env.
 #
@@ -12,7 +12,7 @@
 # log in with the API key, and connect the instance from there.
 
 param(
-    # Bot phone number in international digits (e.g. 5212001234567) to request a
+    # Bot phone number in international digits (e.g. 12025550100) to request a
     # pairing CODE instead of a QR — type the code on the phone, no camera needed.
     [string]$Number = ""
 )

@@ -15,7 +15,7 @@ Stdlib only (urllib, no httpx) so it runs with any Python 3.12+ without
 activating the app virtualenv. The token is never printed — only its length.
 
     python scripts/meta_smoke.py
-    python scripts/meta_smoke.py --to +12025550105 --keep-provider
+    python scripts/meta_smoke.py --to +12025550100 --keep-provider
 """
 
 from __future__ import annotations
@@ -26,26 +26,16 @@ import json
 import pathlib
 import sys
 import urllib.error
-import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENV_PATH = ROOT / ".env"
-FALLBACK_TO = ""
-
-# Graph error codes worth translating — the raw JSON is unhelpful to a non-developer.
 ERROR_HINTS = {
-    190: "El token venció o es inválido. Genera uno nuevo en 'Paso 1. Pruébalo'.",
-    100: "Parámetro inválido: revisa META_PHONE_NUMBER_ID en .env.",
-    131030: (
-        "El número destino no está en la lista de destinatarios de prueba. "
-        "Agrégalo en 'Paso 1. Pruébalo' > campo 'Para' (te llega un código por WhatsApp)."
-    ),
-    131047: (
-        "Pasaron más de 24 h desde el último mensaje del cliente: "
-        "fuera de esa ventana solo se pueden enviar plantillas aprobadas."
-    ),
-    133010: "El número aún no está registrado en la cuenta de WhatsApp Business.",
+    190: "The access token is invalid or has expired. Generate a new one in your Meta app.",
+    100: "Check the parameters, including META_PHONE_NUMBER_ID.",
+    131030: "Add and verify the recipient in the test sender's allowed recipients.",
+    131047: "The service window is closed. Use an approved template for an eligible use case.",
+    133010: "Register the number in your WhatsApp Business account.",
 }
 
 
@@ -78,12 +68,12 @@ def set_env_value(path: pathlib.Path, key: str, value: str) -> None:
         lines[i] = f"{key}={value}{comment}"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return
-    raise KeyError(f"{key} no existe en {path}")
+    raise KeyError(f"{key} is missing from {path}")
 
 
 def graph(url: str, token: str, payload: dict[str, object] | None = None) -> dict[str, object]:
     """Call Graph and return the parsed body. Errors come back as {'error': {...}}
-    rather than raising, so the caller can translate the code into Spanish."""
+    rather than raising, so the caller can explain the error."""
     data = json.dumps(payload).encode() if payload is not None else None
     request = urllib.request.Request(url, data=data, method="POST" if data else "GET")
     request.add_header("Authorization", f"Bearer {token}")
@@ -99,139 +89,75 @@ def graph(url: str, token: str, payload: dict[str, object] | None = None) -> dic
         except ValueError:
             return {"error": {"message": f"HTTP {exc.code}: {body[:300]}", "code": exc.code}}
     except urllib.error.URLError as exc:
-        return {"error": {"message": f"Sin conexión con Graph: {exc.reason}", "code": 0}}
+        return {"error": {"message": f"Graph connection failed: {exc.reason}", "code": 0}}
 
 
 def explain(result: dict[str, object], token: str = "") -> str:
-    """Turn a Graph error object into one actionable Spanish line.
+    """Turn a Graph error object into an actionable message.
 
     Graph echoes the offending token back in some messages ("Malformed access
     token EAA..."), so redact it before printing — this script's contract is that
     the token never reaches the terminal."""
     error = result.get("error")
     if not isinstance(error, dict):
-        return "Respuesta inesperada de Meta."
+        return "Unexpected response from Meta."
     code = error.get("code")
-    detail = str(error.get("error_user_msg") or error.get("message") or "sin detalle")
+    detail = str(error.get("error_user_msg") or error.get("message") or "no detail")
     if token:
-        detail = detail.replace(token, "<token censurado>")
+        detail = detail.replace(token, "<redacted>")
     hint = ERROR_HINTS.get(code if isinstance(code, int) else -1)
     return f"{detail}\n     -> {hint}" if hint else detail
 
 
-CONSOLE_URL = "https://developers.facebook.com/apps/"
-
-
 def prompt_for_token() -> str:
-    """Ask for the token and save it to .env, so the operator never edits the file.
-
-    Read with getpass: the token is a live credential and this terminal may be
-    shared or recorded, so it must not land in the scrollback. Returns "" if the
-    operator cancels or pastes something that clearly is not a token — better to
-    stop than to write garbage into .env.
-    """
-    print("Falta el token de acceso de Meta. Consíguelo así (1 minuto):\n")
-    print(f"  1. Abre:  {CONSOLE_URL}")
-    print("  2. En 'Paso 1. Pruébalo' presiona el botón 'Generar token'.")
-    print("     (Se abre una ventana de Facebook; acepta y regresa.)")
-    print("  3. Copia el token que aparece en el campo de arriba.\n")
-    # getpass on Windows reads the console directly and would hang forever when
-    # stdin is redirected (a pipe, a CI run), so only hide the input on a real tty.
-    ask = getpass.getpass if sys.stdin.isatty() else input
+    """Store a supplied token locally without echoing it to an interactive terminal."""
+    print("Open https://developers.facebook.com/apps/ and select your own WhatsApp app.")
     try:
-        token = ask("Pega el token aquí y presiona Enter (no se verá): ").strip()
-    except (EOFError, KeyboardInterrupt):
-        print("\nCancelado.")
+        token = (getpass.getpass("Access token: ") if sys.stdin.isatty()
+                 else sys.stdin.readline()).strip()
+    except (KeyboardInterrupt, EOFError):
         return ""
-    if not token:
-        print("[X] No pegaste nada.")
-        return ""
-    # Meta user/system-user tokens all start with EAA; catching this here turns a
-    # confusing Graph 190 into an obvious "copiaste el texto equivocado".
     if not token.startswith("EAA") or len(token) < 50:
-        print("[X] Eso no parece un token de Meta (deben empezar con 'EAA' y ser largos).")
-        print("    Revisa que hayas copiado el campo del token y no otro texto.")
+        print("The supplied value does not look like a Meta access token.")
         return ""
     set_env_value(ENV_PATH, "META_ACCESS_TOKEN", token)
-    print(f"[OK] Guardado en .env ({len(token)} caracteres, no se muestra).\n")
     return token
 
 
 def main() -> int:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")  # acentos legibles en consolas Windows
-
-    parser = argparse.ArgumentParser(description="Prueba las credenciales de Meta Cloud API.")
-    parser.add_argument("--to", help="destino E.164 (default: el primero de ADMIN_PHONES)")
-    parser.add_argument(
-        "--keep-provider",
-        action="store_true",
-        help="no cambiar WHATSAPP_PROVIDER a 'meta' aunque el envío funcione",
-    )
+    parser = argparse.ArgumentParser(description="Validate Meta credentials and send a test template.")
+    parser.add_argument("--to", help="recipient in E.164 format (defaults to the first configured admin)")
+    parser.add_argument("--keep-provider", action="store_true", help="preserve the configured provider")
     args = parser.parse_args()
-
     env = read_env(ENV_PATH)
-    token = env.get("META_ACCESS_TOKEN", "")
-    phone_id = env.get("META_PHONE_NUMBER_ID", "")
-    version = env.get("META_API_VERSION", "v25.0")
-    # ADMIN_PHONES is the lender's own number(s) — the natural target for a test send.
     admins = [p.strip() for p in env.get("ADMIN_PHONES", "").split(",") if p.strip()]
-    to = args.to or (admins[0] if admins else FALLBACK_TO)
-    if not to:
-        parser.error("Supply a recipient via --to or ADMIN_PHONES.")
-    if not token:
-        token = prompt_for_token()
-        if not token:
-            return 1
+    recipient = args.to or next(iter(admins), "")
+    if not recipient:
+        parser.error("Supply --to or set ADMIN_PHONES before sending a test message.")
+    phone_id = env.get("META_PHONE_NUMBER_ID")
     if not phone_id:
-        print("[X] Falta META_PHONE_NUMBER_ID en .env.")
+        parser.error("Set META_PHONE_NUMBER_ID in .env.")
+    token = env.get("META_ACCESS_TOKEN") or prompt_for_token()
+    if not token:
         return 1
-
-    base = f"https://graph.facebook.com/{version}"
-    print(f"Token leído de .env ({len(token)} caracteres, no se muestra).")
-
-    print("\n[1/2] Verificando el token contra el número...")
-    fields = urllib.parse.urlencode({"fields": "display_phone_number,verified_name,quality_rating"})
-    info = graph(f"{base}/{phone_id}?{fields}", token)
+    base = "https://graph.facebook.com/" + env.get("META_API_VERSION", "v25.0")
+    info = graph(f"{base}/{phone_id}?fields=id,quality_rating", token)
     if "error" in info:
-        print(f"[X] El token no sirve: {explain(info, token)}")
+        print(explain(info, token))
         return 1
-    print(f"[OK] Número {info.get('display_phone_number')} "
-          f"({info.get('verified_name')}) — calidad: {info.get('quality_rating')}")
-
-    print(f"\n[2/2] Enviando plantilla 'hello_world' a {to}...")
-    sent = graph(
-        f"{base}/{phone_id}/messages",
-        token,
-        {
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": "".join(ch for ch in to if ch.isdigit()),
-            "type": "template",
-            "template": {"name": "hello_world", "language": {"code": "en_US"}},
-        },
-    )
+    print("The sender is accessible. Sending the hello_world test template.")
+    sent = graph(f"{base}/{phone_id}/messages", token, {
+        "messaging_product": "whatsapp", "recipient_type": "individual",
+        "to": "".join(ch for ch in recipient if ch.isdigit()), "type": "template",
+        "template": {"name": "hello_world", "language": {"code": "en_US"}},
+    })
     if "error" in sent:
-        print(f"[X] No se envió: {explain(sent, token)}")
+        print(explain(sent, token))
         return 1
-    messages = sent.get("messages")
-    message_id = (
-        messages[0].get("id", "?")
-        if isinstance(messages, list) and messages and isinstance(messages[0], dict)
-        else "?"
-    )
-    print(f"[OK] Aceptado por Meta. id={message_id}")
-    print(f"     Revisa WhatsApp en {to} — debe llegar en segundos.")
-
-    if args.keep_provider:
-        print("\n(--keep-provider) No toqué WHATSAPP_PROVIDER.")
-        return 0
-    if env.get("WHATSAPP_PROVIDER") == "meta":
-        print("\nWHATSAPP_PROVIDER ya estaba en 'meta'. Nada que cambiar.")
-        return 0
-    set_env_value(ENV_PATH, "WHATSAPP_PROVIDER", "meta")
-    print("\n[OK] .env actualizado: WHATSAPP_PROVIDER=meta")
-    print("     Reinicia el bot para que tome el proveedor oficial.")
+    print("Meta accepted the message. Check the selected recipient for delivery.")
+    if not args.keep_provider and env.get("WHATSAPP_PROVIDER") != "meta":
+        set_env_value(ENV_PATH, "WHATSAPP_PROVIDER", "meta")
+        print("Selected the Meta provider in .env. Restart the service to apply it.")
     return 0
 
 

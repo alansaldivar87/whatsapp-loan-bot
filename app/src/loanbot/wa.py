@@ -52,6 +52,6 @@ async def send_outgoing(client: WhatsAppClient, out: Outgoing) -> bool:
         ):
             return True
         logger.warning(
-            "template %r to %s failed; falling back to free-form text", out.template, out.to
+            "template %r failed; attempting free-form delivery", out.template
         )
     return await client.send_text(out.to, out.text)

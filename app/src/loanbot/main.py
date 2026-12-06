@@ -28,6 +28,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+# Provider URLs include account IDs, and webhook handshakes include the verification
+# token in the query string. The application logs event counts and delivery statuses.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 logger = logging.getLogger("loanbot.main")
 
 
@@ -59,13 +63,13 @@ async def health() -> dict[str, object]:
         with Session(engine) as session:
             session.execute(sql_text("SELECT 1")).one()
     except Exception as exc:  # noqa: BLE001 - health probe must never raise
-        logger.warning("health: db probe failed: %s", exc)
+        logger.warning("health: db probe failed: %s", type(exc).__name__)
         db_ok = False
     try:
         async with make_wa_client(settings, timeout=5.0) as client:
             wa_ok = await client.is_connected()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("health: whatsapp probe failed: %s", exc)
+        logger.warning("health: whatsapp probe failed: %s", type(exc).__name__)
         wa_ok = False
     status = "ok" if (db_ok and wa_ok) else "degraded"
     return {

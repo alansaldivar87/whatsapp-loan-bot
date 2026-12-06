@@ -65,10 +65,8 @@ class EvolutionClient:
             resp = await self._http.post(url, json=payload, headers=headers)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            # %r, not %s: several httpx errors stringify to "" making the log useless.
-            # On a 4xx/5xx, include the response body — Evolution explains itself there.
-            body = exc.response.text[:300] if isinstance(exc, httpx.HTTPStatusError) else ""
-            logger.error("send_text to %s failed: %r %s", number, exc, body)
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            logger.error("evolution send failed (%s, HTTP %s)", type(exc).__name__, status)
             return False
         return True
 
@@ -81,7 +79,7 @@ class EvolutionClient:
             resp.raise_for_status()
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            logger.warning("evolution state check failed: %s", exc)
+            logger.warning("evolution state check failed: %s", type(exc).__name__)
             return False
         state = (data.get("instance") or {}).get("state")
         return state == "open"

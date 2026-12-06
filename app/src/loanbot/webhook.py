@@ -137,7 +137,17 @@ def parse_meta_inbound(payload: dict[str, Any]) -> list[InboundMessage]:
         for change in entry.get("changes") or []:
             if not isinstance(change, dict):
                 continue
-            value = change.get("value") or {}
+            value = change.get("value")
+            if not isinstance(value, dict):
+                continue
+            for update in value.get("statuses") or []:
+                if not isinstance(update, dict):
+                    continue
+                status = update.get("status")
+                if status in ("sent", "delivered", "read", "failed"):
+                    codes = [err["code"] for err in update.get("errors") or []
+                             if isinstance(err, dict) and type(err.get("code")) is int]
+                    logger.info("Meta event: delivery=%s error_codes=%s", status, codes)
             names = {
                 c.get("wa_id"): (c.get("profile") or {}).get("name")
                 for c in value.get("contacts") or []
@@ -231,25 +241,15 @@ async def webhook(request: Request) -> dict[str, bool]:
 
     # Skip messages with no text (sticker, voice note, image w/o caption, status
     # callbacks). Ack with 200 so the sender doesn't retry.
-    actionable = []
-    for msg in messages:
-        if msg.text:
-            actionable.append(msg)
-        else:
-            logger.debug(
-                "webhook: empty text from %s (%s); skipping dispatch",
-                msg.sender_e164 or msg.sender_jid, msg.push_name,
-            )
+    actionable = [msg for msg in messages if msg.text]
     if not actionable:
         return {"ok": True}
 
+    if payload.get("object") == "whatsapp_business_account":
+        logger.info("Meta event: inbound messages=%d", len(actionable))
     replies = []
     with Session(engine) as session:
         for msg in actionable:
-            logger.info(
-                "inbound from=%s (%s) fromMe=%s text=%r",
-                msg.sender_e164 or msg.sender_jid, msg.push_name, msg.from_me, msg.text,
-            )
             replies.extend(handle_message(session, settings, msg))
 
     if replies:

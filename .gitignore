@@ -32,3 +32,26 @@ infra/qr.png
 # OS
 .DS_Store
 Thumbs.db
+
+# Local credentials, lender data, and backups
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.jsonl
+*.log
+*.sql.gz
+*.dump
+*.bak
+*.tgz
+*.tar.gz
+backups/
+*.sql
+!infra/postgres/init.sql

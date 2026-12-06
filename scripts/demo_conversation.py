@@ -10,17 +10,9 @@ the console provider's transcript file and print them as a chat.
 Every webhook POST is signed with ``META_APP_SECRET`` from ``.env`` (when set), the
 same ``X-Hub-Signature-256`` the real Meta sends — otherwise the app rejects it.
 
-No WhatsApp connection, no token, no chip, no internet needed. The point is to
-*see the bot work*: the guided "nuevo" flow (interest rate, number of
-installments, frequency), the ``tabla`` payment schedule, ``lista``, ``pagado``
-with confirmation, a manual ``recordar``, the daily reminder engine, its
-idempotency (a second run sends nothing), and the polite rejection of a
-non-admin number.
-
-Usage (with the app already running on the demo port):
-
-    python scripts/demo_conversation.py
-    python scripts/demo_conversation.py --base-url http://127.0.0.1:8020
+The console demo registers two fictional loans and exercises the schedule, payoff,
+manual reminder, daily scan, and unknown-sender response. Start the console service
+first, then run this script from the repository root.
 """
 
 from __future__ import annotations
@@ -29,6 +21,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import os
 import pathlib
 import sys
 import time
@@ -46,7 +39,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8020"
 # only need to look like the real webhook fields, not be real.
 WABA_ID = "DEMO_WABA"
 PHONE_NUMBER_ID = "DEMO_PHONE_ID"
-STRANGER = "12025550103"  # a non-admin number, to show the access guard
+STRANGER = "12025550199"  # fictional, outside the demo allowlist
 
 
 def read_env(path: pathlib.Path) -> dict[str, str]:
@@ -143,8 +136,7 @@ class Transcript:
         self._offset = 0
 
     def reset(self) -> None:
-        self._path.write_text("", encoding="utf-8")
-        self._offset = 0
+        self._offset = self._path.stat().st_size if self._path.exists() else 0
 
     def new_lines(self) -> list[dict[str, str]]:
         if not self._path.exists():
@@ -173,108 +165,52 @@ def _print_replies(transcript: Transcript) -> None:
 
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")  # emoji + acentos on Windows consoles
-
-    parser = argparse.ArgumentParser(description="Demo conversacional del loanbot (offline).")
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="Run a fictional conversation on the console provider.")
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
-    parser.add_argument("--outbox", default=str(DEFAULT_OUTBOX))
+    parser.add_argument("--outbox")
     args = parser.parse_args()
-
-    env = read_env(ENV_PATH)
-    admin_token = env.get("ADMIN_TOKEN", "")
-    # Empty unless the operator set it: then the webhook demands a valid signature.
-    app_secret = env.get("META_APP_SECRET", "")
-    admins = [p.strip() for p in env.get("ADMIN_PHONES", "").split(",") if p.strip()]
-    admin_digits = "".join(ch for ch in (admins[0] if admins else "+12025550101") if ch.isdigit())
-
-    transcript = Transcript(pathlib.Path(args.outbox))
-    transcript.reset()
-
-    webhook_url = f"{args.base_url}/webhook"
+    env = {**read_env(ENV_PATH), **os.environ}
     health = get(f"{args.base_url}/health")
-    if health.get("_error"):
-        print(f"[X] No pude conectar con {args.base_url} — ¿está corriendo la app?")
-        print(f"    Detalle: {health['_error']}")
+    if health.get("provider") != "console" or health.get("status") != "ok":
+        print("Start a healthy console instance before running the demo.")
         return 1
-    print("=" * 66)
-    print("  DEMO OFFLINE DEL BOT DE PRÉSTAMOS  (sin WhatsApp real)")
-    print("=" * 66)
-    print(f"  Salud: estado={health.get('status')}  db={health.get('db')}  "
-          f"wa={health.get('wa')}  proveedor={health.get('provider')}")
-    print(f"  Prestamista (admin) simulado: +{admin_digits}")
-    print("=" * 66)
-
-    # Dates computed in the bot's timezone so the reminder demo always lands:
-    # one loan due in 3 days (recordatorio previo) and one due hoy.
-    today = datetime.now(ZoneInfo("America/Mexico_City")).date()
-    due_pre = (today + timedelta(days=3)).strftime("%d/%m/%Y")
-    due_today = today.strftime("%d/%m/%Y")
-
+    admins = [p.strip() for p in env.get("ADMIN_PHONES", "").split(",") if p.strip()]
+    if not admins or not env.get("ADMIN_TOKEN"):
+        print("Set ADMIN_PHONES and ADMIN_TOKEN in the console settings.")
+        return 1
+    admin = "".join(ch for ch in admins[0] if ch.isdigit())
+    transcript = Transcript(pathlib.Path(args.outbox or env.get("CONSOLE_OUTBOX_PATH") or DEFAULT_OUTBOX))
+    transcript.reset()
+    webhook_url = f"{args.base_url}/webhook"
+    today = datetime.now(ZoneInfo(env.get("TIMEZONE", "America/Mexico_City"))).date()
+    lead = int(env.get("PRE_DUE_DAYS", "3"))
     conversation = [
-        "menú",
-        # --- Préstamo #1: a plazos y con el interés de siempre ---
-        "nuevo",
-        "María de los Ángeles",
-        "9001234567",
-        "3500",
-        "ok",               # tasa: acepta el DEFAULT_INTEREST_RATE (10%)
-        "4",                # cuatro abonos...
-        "quincenal",        # ...cada quince días
-        due_pre,            # primer pago en 3 días -> dispara recordatorio previo
-        "sí",               # confirmar y registrar el préstamo #1
-        "tabla",
-        "1",                # tabulador: las 4 cuotas del préstamo de María
-        # --- Préstamo #2: pago único y sin interés ---
-        "nuevo",
-        "Carlos Ramírez",
-        "12025550104",
-        "1200",
-        "0",                # sin interés
-        "ok",               # un solo pago (no pregunta frecuencia)
-        due_today,          # vence hoy
-        "sí",               # confirmar y registrar el préstamo #2
-        "lista",
-        "recordar",
-        "2",                # recordatorio manual al préstamo #2 (Carlos)
-        "pagado Carlos",
-        "sí",               # confirmar el pago
-        "lista",            # ahora Carlos ya no aparece
+        "menu", "new", "Demo North", "+12025550101", "3500", "ok", "4", "every 15 days",
+        (today + timedelta(days=lead)).isoformat(), "yes", "schedule Demo North",
+        "new", "Demo South", "+12025550102", "1200", "0", "ok", today.isoformat(),
+        "yes", "list", "remind Demo South", "paid Demo South", "yes", "list",
     ]
-
+    print("Offline loan demo")
     for text in conversation:
-        print(f"\n  👤 admin → «{text}»")
-        result = post(webhook_url, meta_inbound(admin_digits, text, "Demo"), {}, app_secret)
-        if "_http_error" in result:
-            print(f"     [X] webhook respondió {result['_http_error']}: {result.get('_body')}")
+        print(f"\nLender → {text}")
+        reply = post(webhook_url, meta_inbound(admin, text, "Demo Lender"), {},
+                     env.get("META_APP_SECRET", ""))
+        if reply.get("ok") is not True:
+            print("The local webhook did not accept the demo message.")
+            return 1
         _print_replies(transcript)
-
-    # --- Reminder engine (what the daily 9:00 scan does), triggered on demand ---
-    print("\n" + "-" * 66)
-    print("  ⏰ Escaneo de recordatorios (lo que corre solo cada día a las 9:00)")
-    print("-" * 66)
-    rem_url = f"{args.base_url}/admin/run-reminders"
-    summary = post(rem_url, {}, {"X-Admin-Token": admin_token})
-    print(f"  1ª corrida → {json.dumps(summary, ensure_ascii=False)}")
+    for run in (1, 2):
+        summary = post(f"{args.base_url}/admin/run-reminders", {},
+                       {"X-Admin-Token": env["ADMIN_TOKEN"]})
+        print(f"Reminder scan {run}: {summary}")
+        if "sent" not in summary or summary.get("failed") or (run == 2 and summary["sent"] != 0):
+            return 1
+        _print_replies(transcript)
+    result = post(webhook_url, meta_inbound(STRANGER, "hello", "Demo Visitor"), {},
+                  env.get("META_APP_SECRET", ""))
     _print_replies(transcript)
-
-    summary2 = post(rem_url, {}, {"X-Admin-Token": admin_token})
-    print(f"\n  2ª corrida (mismo día) → {json.dumps(summary2, ensure_ascii=False)}")
-    print("     ✔ idempotencia: no reenvía nada, planned=0 sent=0")
-    _print_replies(transcript)
-
-    # --- Access guard: a number that is not the admin ---
-    print("\n" + "-" * 66)
-    print("  🔒 Un número desconocido escribe al bot")
-    print("-" * 66)
-    print(f"\n  📵 desconocido (+{STRANGER}) → «hola, ¿quién eres?»")
-    post(webhook_url, meta_inbound(STRANGER, "hola, ¿quién eres?", "Desconocido"), {}, app_secret)
-    _print_replies(transcript)
-
-    print("\n" + "=" * 66)
-    print("  ✅ Fin de la demo. Todo lo anterior corrió contra la app real")
-    print("     (FastAPI + base de datos); solo el envío a WhatsApp fue simulado.")
-    print("=" * 66)
-    return 0
+    return 0 if result.get("ok") is True else 1
 
 
 if __name__ == "__main__":

@@ -26,10 +26,10 @@ from zoneinfo import ZoneInfo
 from sqlmodel import Session
 
 from loanbot import crud
-from loanbot import messages_es_mx as M
 from loanbot.amortization import loan_next_payment
 from loanbot.commands import Outgoing
 from loanbot.config import Settings
+from loanbot.messages import Messages
 from loanbot.models import ReminderKind
 from loanbot.wa import make_wa_client, send_outgoing
 
@@ -56,13 +56,13 @@ def today_in_tz(settings: Settings) -> date:
 
 
 def _message_for(
-    kind: ReminderKind, name: str, amount: float, due: date, today: date
+    messages: Messages, kind: ReminderKind, name: str, amount: float, due: date, today: date
 ) -> str:
     if kind is ReminderKind.PRE_DUE:
-        return M.reminder_pre_due(name, amount, due, (due - today).days)
+        return messages.reminder_pre_due(name, amount, due, (due - today).days)
     if kind is ReminderKind.DUE:
-        return M.reminder_due(name, amount, due)
-    return M.reminder_overdue(name, amount, due)
+        return messages.reminder_due(name, amount, due)
+    return messages.reminder_overdue(name, amount, due)
 
 
 def _template_for(kind: ReminderKind, settings: Settings) -> str:
@@ -77,12 +77,13 @@ def plan_reminders(
     session: Session, settings: Settings, today: date
 ) -> list[PlannedReminder]:
     """Decide which reminders to send today. Pure read — no sends, no writes."""
+    messages = settings.messages
     planned: list[PlannedReminder] = []
     for loan, cust in crud.list_active_loans(session):
         assert loan.id is not None
-        # What they owe NEXT — the first cuota their approved payments haven't covered.
-        # Using loan.due_date here would chase a borrower who already paid cuota 1, and
-        # would never remind them about cuotas 2..N.
+        # What they owe NEXT — the first installment their approved payments haven't covered.
+        # Using loan.due_date here would chase a borrower who already paid installment 1, and
+        # would never remind them about installments 2..N.
         nxt = loan_next_payment(loan, crud.approved_paid_total(session, loan.id))
         if nxt is None:
             continue  # fully covered; the approval path marks it PAID
@@ -114,10 +115,10 @@ def plan_reminders(
                 customer_name=cust.name,
                 customer_phone=cust.phone_e164,
                 kind=kind,
-                text=_message_for(kind, cust.name, nxt.amount, nxt.due, today),
+                text=_message_for(messages, kind, cust.name, nxt.amount, nxt.due, today),
                 template=_template_for(kind, settings),
                 template_params=(
-                    cust.name, M.fmt_money(nxt.amount), M.fmt_date(nxt.due)
+                    cust.name, messages.fmt_money(nxt.amount), messages.fmt_date(nxt.due)
                 ),
             )
         )

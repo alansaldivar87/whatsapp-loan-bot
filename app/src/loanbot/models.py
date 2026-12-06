@@ -3,7 +3,7 @@
 Tables:
 - Customer / Loan: the core domain. A loan carries simple interest
   (``interest_rate`` % over the principal) and an optional installment plan
-  (``installments`` cuotas every ``frequency``); the amortization schedule is
+  (``installments`` installments every ``frequency``); the amortization schedule is
   derived, never stored (see ``loanbot.amortization``).
 - Payment / Arrangement: client-reported events that require super-admin approval
   before they take effect (a payment reduces the balance; an arrangement moves the
@@ -73,8 +73,8 @@ class Loan(SQLModel, table=True):
     # Renegotiable per loan; existing pre-migration rows keep 0 so a schema
     # upgrade never silently grows anyone's debt.
     interest_rate: float = 0.0
-    # Installment plan: total is split into `installments` equal cuotas spaced by
-    # `frequency`, with `due_date` as the FIRST cuota's date (and the only one for
+    # Installment plan: total is split into `installments` equal installments spaced by
+    # `frequency`, with `due_date` as the FIRST installment's date (and the only one for
     # frequency=unico). The schedule itself is computed, never stored.
     installments: int = 1
     frequency: PaymentFrequency = Field(default=PaymentFrequency.UNICO)

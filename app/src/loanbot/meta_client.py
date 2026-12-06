@@ -29,6 +29,7 @@ class MetaClient:
     def __init__(self, settings: Settings, *, timeout: float = 20.0) -> None:
         self._base = f"https://graph.facebook.com/{settings.meta_api_version}"
         self._phone_id = settings.meta_phone_number_id
+        self._language = settings.bot_language
         self._token = settings.meta_access_token
         self._timeout = timeout
         self._client: httpx.AsyncClient | None = None
@@ -67,11 +68,8 @@ class MetaClient:
             resp = await self._http.post(url, json=payload, headers=self._headers)
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            # %r, not %s: several httpx errors stringify to "" making the log useless.
-            # On a 4xx/5xx include the response body — Graph explains itself there
-            # (e.g. 131047 = re-engagement required -> a template is needed).
-            body = exc.response.text[:300] if isinstance(exc, httpx.HTTPStatusError) else ""
-            logger.error("meta send to %s failed: %r %s", payload.get("to"), exc, body)
+            status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+            logger.error("meta send failed (%s, HTTP %s)", type(exc).__name__, status)
             return False
         return True
 
@@ -94,7 +92,7 @@ class MetaClient:
         template: str,
         body_params: list[str],
         *,
-        language: str = "es_MX",
+        language: str | None = None,
     ) -> bool:
         """Send a pre-approved template (works outside the 24h window)."""
         number = "".join(ch for ch in to_e164 if ch.isdigit())
@@ -114,7 +112,7 @@ class MetaClient:
                 "type": "template",
                 "template": {
                     "name": template,
-                    "language": {"code": language},
+                    "language": {"code": language or self._language},
                     "components": components,
                 },
             }
@@ -132,7 +130,7 @@ class MetaClient:
             )
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            logger.warning("meta token/number probe failed: %r", exc)
+            logger.warning("meta token/number probe failed: %s", type(exc).__name__)
             return False
         return True
 

@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from types import TracebackType
 
 from loanbot.config import Settings
+from loanbot.messages import Language, messages_for
 
 logger = logging.getLogger("loanbot.console")
 
@@ -26,6 +28,13 @@ logger = logging.getLogger("loanbot.console")
 class ConsoleClient:
     def __init__(self, settings: Settings, *, timeout: float = 20.0) -> None:
         # timeout is accepted only for interface parity with the HTTP clients.
+        self._language = settings.bot_language
+        self._template_keys = {
+            settings.meta_template_pre_due: "template_pre_due",
+            settings.meta_template_due: "template_due",
+            settings.meta_template_overdue: "template_overdue",
+            settings.meta_template_update: "template_update",
+        }
         self._outbox = settings.console_outbox_path.strip()
 
     async def __aenter__(self) -> ConsoleClient:
@@ -40,8 +49,8 @@ class ConsoleClient:
         return None
 
     def _record(self, to_e164: str, text: str, kind: str) -> None:
-        # Flatten newlines for a one-line server log; keep the real text in the outbox.
-        logger.info("[WA-SIM] -> %s | %s", to_e164, text.replace("\n", " / "))
+        # Only the explicitly enabled private transcript holds message contents.
+        logger.info("Simulated outbound %s", kind)
         if not self._outbox:
             return
         line = json.dumps({"to": to_e164, "text": text, "kind": kind}, ensure_ascii=False)
@@ -49,7 +58,7 @@ class ConsoleClient:
             with open(self._outbox, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except OSError as exc:  # a broken transcript file must never break a send
-            logger.warning("no pude escribir el outbox %s: %s", self._outbox, exc)
+            logger.warning("could not write the outbox %s: %s", self._outbox, exc)
 
     async def send_text(self, to_e164: str, text: str) -> bool:
         """Pretend to send a free-form text. Always 'succeeds'."""
@@ -62,10 +71,16 @@ class ConsoleClient:
         template: str,
         body_params: list[str],
         *,
-        language: str = "es_MX",
+        language: Language | None = None,
     ) -> bool:
         """Pretend to send a template; render it as text for the transcript."""
-        rendered = f"[plantilla {template}] " + " · ".join(body_params)
+        locale = language or self._language
+        key = self._template_keys.get(template)
+        if key and len(body_params) == 3:
+            body = messages_for(locale)[key]
+            rendered = re.sub(r"\{\{([1-3])\}\}", lambda m: body_params[int(m[1]) - 1], body)
+        else:
+            rendered = f"[{template} / {locale}] " + " · ".join(body_params)
         self._record(to_e164, rendered, "template")
         return True
 

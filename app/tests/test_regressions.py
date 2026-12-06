@@ -20,12 +20,12 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
 from loanbot import crud
-from loanbot import messages_es_mx as M
 from loanbot import webhook as webhook_mod
 from loanbot.amortization import next_unpaid, schedule
 from loanbot.commands import Outgoing, handle_message
 from loanbot.config import Settings, get_settings
 from loanbot.main import app
+from loanbot.messages import SPANISH as M
 from loanbot.migrations import run_migrations
 from loanbot.models import (
     ApprovalStatus,
@@ -38,9 +38,9 @@ from loanbot.reminders import plan_reminders, today_in_tz
 from loanbot.schema import InboundMessage
 from loanbot.wa import send_outgoing
 
-ADMIN = "+522001234567"
-SUPER = "+12025550111"
-CUST = "+528001234567"
+ADMIN = "+12025550100"
+SUPER = "+12025550103"
+CUST = "+12025550101"
 
 
 @pytest.fixture
@@ -58,6 +58,7 @@ def session() -> Iterator[Session]:
 @pytest.fixture
 def settings() -> Settings:
     return Settings(
+        bot_language="es_MX",
         admin_phones=[ADMIN],
         super_admin_phones=[SUPER],
         timezone="America/Mexico_City",
@@ -95,7 +96,7 @@ def _loan_with_schedule(
     frequency: PaymentFrequency = PaymentFrequency.QUINCENAL,
     status: LoanStatus = LoanStatus.ACTIVE,
 ) -> Loan:
-    cust = crud.get_or_create_customer(session, "Juan", CUST)
+    cust = crud.get_or_create_customer(session, "Demo", CUST)
     assert cust.id is not None
     return crud.create_loan(
         session, cust.id, principal, first_due,
@@ -195,9 +196,9 @@ def _meta_payload(body: str = "hola") -> dict[str, object]:
                 "field": "messages",
                 "value": {
                     "messaging_product": "whatsapp",
-                    "metadata": {"phone_number_id": "111222333"},
+                    "metadata": {"phone_number_id": "example-sender-id"},
                     "messages": [{
-                        "from": "5212001234567", "id": "wamid.A",
+                        "from": "12025550104", "id": "wamid.A",
                         "type": "text", "text": {"body": body},
                     }],
                 },
@@ -248,9 +249,9 @@ def test_meta_credentials_require_app_secret() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Everything the borrower sees hung off loan.due_date (the FIRST cuota), so a
-#    loan in installments never advanced: pay cuota 1 and you were still chased
-#    for the same date forever, and cuotas 2..N were never mentioned.
+# 3. Everything the borrower sees hung off loan.due_date (the first installment), so a
+#    loan in installments never advanced: pay installment 1 and you were still chased
+#    for the same date forever, and installments 2..N were never mentioned.
 # ---------------------------------------------------------------------------
 def test_next_unpaid_moves_to_the_first_uncovered_cuota() -> None:
     rows = schedule(1000, 0, 4, PaymentFrequency.SEMANAL, date(2099, 1, 1))  # 4 x 250
@@ -265,7 +266,7 @@ def test_next_unpaid_moves_to_the_first_uncovered_cuota() -> None:
     assert (one_cuota_paid.number, one_cuota_paid.due, one_cuota_paid.amount) == (
         2, date(2099, 1, 8), 250.0)
 
-    # a partial payment leaves the REST of that cuota owed, same date
+    # a partial payment leaves the REST of that installment owed, same date
     partially_paid = next_unpaid(rows, 100.0)
     assert partially_paid is not None
     assert (partially_paid.number, partially_paid.due, partially_paid.amount) == (
@@ -280,10 +281,10 @@ def test_client_menu_shows_the_next_unpaid_cuota_date(
     today = today_in_tz(settings)
     loan = _loan_with_schedule(session, today - timedelta(days=15))  # 2 x 500 quincenal
     assert loan.id is not None
-    _approve_payment(session, loan.id, 500.0)  # cuota 1 settled
+    _approve_payment(session, loan.id, 500.0)  # installment 1 settled
 
     menu = _reply(session, settings, "hola", sender=CUST)
-    assert M.fmt_date(today) in menu       # cuota 2, due today
+    assert M.fmt_date(today) in menu       # installment 2, due today
     assert "⚠️" not in menu                 # and therefore NOT overdue
     assert "$500 MXN" in menu              # remaining balance
 
@@ -292,7 +293,7 @@ def test_flip_overdue_spares_a_borrower_who_paid_the_first_cuota(
     session: Session, settings: Settings
 ) -> None:
     today = today_in_tz(settings)
-    loan = _loan_with_schedule(session, today - timedelta(days=5))  # cuota 2 -> today+10
+    loan = _loan_with_schedule(session, today - timedelta(days=5))  # installment 2 -> today+10
     assert loan.id is not None
     _approve_payment(session, loan.id, 500.0)
 
@@ -312,8 +313,8 @@ def test_flip_overdue_still_catches_a_genuinely_late_borrower(
 
 
 # ---------------------------------------------------------------------------
-# 4. Reminders were planned off loan.due_date and the FIRST cuota's amount, so a
-#    borrower who had paid cuota 1 kept getting "vencido" texts for it.
+# 4. Reminders were planned off loan.due_date and the first installment's amount, so a
+#    borrower who had paid installment 1 kept getting "vencido" texts for it.
 # ---------------------------------------------------------------------------
 def test_reminders_target_the_next_unpaid_cuota(
     session: Session, settings: Settings
@@ -326,7 +327,7 @@ def test_reminders_target_the_next_unpaid_cuota(
     planned = plan_reminders(session, settings, today)
     assert len(planned) == 1
     p = planned[0]
-    assert p.kind is ReminderKind.DUE          # cuota 2 is due TODAY, not overdue
+    assert p.kind is ReminderKind.DUE          # installment 2 is due TODAY, not overdue
     assert p.template_params[1] == M.fmt_money(500.0)
     assert p.template_params[2] == M.fmt_date(today)
 
@@ -359,7 +360,7 @@ def test_approving_a_catch_up_payment_clears_overdue(
     out = _send(session, settings, f"aprobar p{payment.id}", sender=SUPER)
     assert len(out) == 2
     session.refresh(loan)
-    assert loan.status is LoanStatus.ACTIVE  # cuota 2 isn't due for another 10 days
+    assert loan.status is LoanStatus.ACTIVE  # installment 2 isn't due for another 10 days
 
 
 def test_approving_a_partial_payment_keeps_a_late_loan_overdue(
@@ -375,7 +376,7 @@ def test_approving_a_partial_payment_keeps_a_late_loan_overdue(
 
     _send(session, settings, f"aprobar p{payment.id}", sender=SUPER)
     session.refresh(loan)
-    assert loan.status is LoanStatus.OVERDUE  # cuota 1 is still short $400
+    assert loan.status is LoanStatus.OVERDUE  # installment 1 is still short $400
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +397,7 @@ def test_lowering_the_rate_below_what_was_paid_settles_the_loan(
     assert "$1,100 MXN" in confirm
     done = _reply(session, settings, "sí")
 
-    assert M.interest_paid_off("Juan") in done
+    assert M.interest_paid_off("Demo") in done
     session.refresh(loan)
     assert loan.status is LoanStatus.PAID
 
@@ -414,7 +415,7 @@ def test_a_settled_loan_never_reports_a_negative_balance(
     _reply(session, settings, "sí")
 
     # loan is PAID, so the client menu is the "nothing open" one — no "-$100"
-    assert _reply(session, settings, "hola", sender=CUST) == M.client_no_loans("Juan")
+    assert _reply(session, settings, "hola", sender=CUST) == M.client_no_loans("Demo")
 
 
 # ---------------------------------------------------------------------------
@@ -429,12 +430,12 @@ def test_lista_escapes_the_ref_step_and_keeps_the_flow(
     assert _reply(session, settings, "zzz") == M.not_found("zzz")
 
     listing = _reply(session, settings, "lista")
-    assert "Juan" in listing
+    assert "Demo" in listing
     state = crud.get_state(session, ADMIN)
     assert state is not None and state.flow == "pagado" and state.step == "ref"
 
     # ...and the reference the listing just showed still resolves
-    assert "Juan" in _reply(session, settings, "1")
+    assert "Demo" in _reply(session, settings, "1")
 
 
 def test_menu_escapes_the_ref_step_and_clears_the_flow(
@@ -442,7 +443,7 @@ def test_menu_escapes_the_ref_step_and_clears_the_flow(
 ) -> None:
     _loan_with_schedule(session, date(2099, 8, 15))
     _reply(session, settings, "pagado")
-    assert _reply(session, settings, "menu") == M.MENU
+    assert _reply(session, settings, "menu") == M["MENU"]
     assert crud.get_state(session, ADMIN) is None
 
 
@@ -464,7 +465,7 @@ def test_payment_decision_notice_carries_the_update_template(
     assert notice.to == CUST
     assert notice.template == settings.meta_template_update
     assert notice.template_params == (
-        "Juan", M.update_param_payment_approved(400.0), M.fmt_money(600.0)
+        "Demo", M.update_param_payment_approved(400.0), M.fmt_money(600.0)
     )
 
 
@@ -483,7 +484,7 @@ def test_arrangement_rejection_notice_carries_the_update_template(
     assert notice.to == CUST
     assert notice.template == settings.meta_template_update
     assert notice.template_params is not None
-    assert notice.template_params[1] == M.UPDATE_PARAM_ARRANGEMENT_REJECTED
+    assert notice.template_params[1] == M["UPDATE_PARAM_ARRANGEMENT_REJECTED"]
 
 
 class _FlakyTemplateClient:
@@ -509,7 +510,7 @@ async def test_failed_template_falls_back_to_free_form_text() -> None:
     client = _FlakyTemplateClient()
     out = Outgoing(
         to=CUST, text="Tu pago fue confirmado.",
-        template="actualizacion_cuenta", template_params=("Juan", "ok", "$0 MXN"),
+        template="actualizacion_cuenta", template_params=("Demo", "ok", "$0 MXN"),
     )
     assert await send_outgoing(client, out) is True  # type: ignore[arg-type]
     assert client.templates == ["actualizacion_cuenta"]

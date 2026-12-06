@@ -3,7 +3,7 @@
 # of connect.ps1. Run AFTER `docker compose up -d` once Evolution is healthy.
 #
 #   ./infra/connect.sh                    # QR in the terminal (needs: apt install qrencode)
-#   ./infra/connect.sh 5212001234567      # pairing CODE (no camera, best over SSH)
+#   ./infra/connect.sh 12025550100      # pairing CODE (no camera, best over SSH)
 #
 # Reads EVOLUTION_API_KEY / EVOLUTION_INSTANCE / EVOLUTION_BASE_URL from .env.
 set -euo pipefail

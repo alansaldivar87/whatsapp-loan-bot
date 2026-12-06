@@ -14,7 +14,7 @@ from loanbot import crud
 from loanbot.models import ReminderKind, ReminderLog
 
 TODAY = date(2026, 6, 6)
-CUST = "+528001234567"
+CUST = "+12025550101"
 
 
 @pytest.fixture
@@ -30,7 +30,7 @@ def session() -> Iterator[Session]:
 
 
 def _loan_with_customer(session: Session) -> int:
-    cust = crud.get_or_create_customer(session, "Juan", CUST)
+    cust = crud.get_or_create_customer(session, "Demo", CUST)
     assert cust.id is not None
     loan = crud.create_loan(session, cust.id, 500.0, TODAY)
     assert loan.id is not None

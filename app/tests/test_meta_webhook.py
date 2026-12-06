@@ -7,12 +7,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
+from example_phones import MX_EXAMPLE_PHONE, MX_LEGACY_ID
 from loanbot import webhook as webhook_mod
 from loanbot.config import get_settings
 from loanbot.evolution_client import EvolutionClient
@@ -22,8 +24,8 @@ from loanbot.webhook import parse_meta_inbound
 
 def _meta_payload(
     text: str = "hola",
-    wa_id: str = "5212001234567",
-    name: str = "Juan",
+    wa_id: str = MX_LEGACY_ID,
+    name: str = "Demo",
     message_extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     message: dict[str, Any] = {
@@ -39,15 +41,15 @@ def _meta_payload(
         "object": "whatsapp_business_account",
         "entry": [
             {
-                "id": "100003",
+                "id": "example-waba",
                 "changes": [
                     {
                         "field": "messages",
                         "value": {
                             "messaging_product": "whatsapp",
                             "metadata": {
-                                "display_phone_number": "12025550102",
-                                "phone_number_id": "111222333",
+                                "display_phone_number": "+12025550105",
+                                "phone_number_id": "example-sender-id",
                             },
                             "contacts": [
                                 {"profile": {"name": name}, "wa_id": wa_id}
@@ -67,16 +69,16 @@ def _status_payload() -> dict[str, Any]:
         "object": "whatsapp_business_account",
         "entry": [
             {
-                "id": "100003",
+                "id": "example-waba",
                 "changes": [
                     {
                         "field": "messages",
                         "value": {
                             "messaging_product": "whatsapp",
-                            "metadata": {"phone_number_id": "111222333"},
+                            "metadata": {"phone_number_id": "example-sender-id"},
                             "statuses": [
                                 {"id": "wamid.X", "status": "delivered",
-                                 "recipient_id": "5212001234567"}
+                                 "recipient_id": MX_LEGACY_ID}
                             ],
                         },
                     }
@@ -91,25 +93,25 @@ def test_parse_meta_text_message() -> None:
     msgs = parse_meta_inbound(_meta_payload("hola"))
     assert len(msgs) == 1
     msg = msgs[0]
-    # 5212001234567 is the MX legacy-mobile form; canonical E.164 drops the 1.
-    assert msg.sender_e164 == "+522001234567"
+    # The carrier's legacy mobile form has an extra 1 after the country code.
+    assert msg.sender_e164 == MX_EXAMPLE_PHONE
     assert msg.text == "hola"
-    assert msg.push_name == "Juan"
+    assert msg.push_name == "Demo"
     assert msg.from_me is False
-    assert msg.instance == "111222333"
+    assert msg.instance == "example-sender-id"
 
 
 def test_parse_meta_us_number() -> None:
-    msgs = parse_meta_inbound(_meta_payload("menú", wa_id="12025550101", name="Demo"))
+    msgs = parse_meta_inbound(_meta_payload("menú", wa_id="12025550104", name="Demo Operator"))
     assert len(msgs) == 1
-    assert msgs[0].sender_e164 == "+12025550101"
+    assert msgs[0].sender_e164 == "+12025550104"
 
 
 def test_parse_meta_button_reply() -> None:
     msgs = parse_meta_inbound(
         _meta_payload(
             message_extra={
-                "from": "5212001234567",
+                "from": MX_LEGACY_ID,
                 "type": "button",
                 "button": {"payload": "PAGADO", "text": "pagado"},
             }
@@ -123,7 +125,7 @@ def test_parse_meta_image_without_caption_yields_empty_text() -> None:
     msgs = parse_meta_inbound(
         _meta_payload(
             message_extra={
-                "from": "5212001234567",
+                "from": MX_LEGACY_ID,
                 "type": "image",
                 "image": {"id": "MEDIA_ID", "mime_type": "image/jpeg"},
             }
@@ -201,6 +203,7 @@ def test_meta_post_rejected_without_valid_signature(
 
 def test_meta_post_accepted_with_valid_signature_and_dispatches(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     secured = get_settings().model_copy(update={"meta_app_secret": "app-secret"})
     monkeypatch.setattr(webhook_mod, "get_settings", lambda: secured)
@@ -210,9 +213,10 @@ def test_meta_post_accepted_with_valid_signature_and_dispatches(
         sent.append((to, text))
         return True
 
-    # Sender is NOT an admin (conftest sets +12025550110), so the bot answers with
+    # Sender is NOT an admin (conftest sets +12025550198), so the bot answers with
     # the polite brush-off — one outbound message proves parse -> dispatch -> send.
-    body = json.dumps(_meta_payload("hola", wa_id="5212001234567")).encode()
+    caplog.set_level(logging.INFO, logger="loanbot.webhook")
+    body = json.dumps(_meta_payload("Private fixture text", name="Private fixture name")).encode()
     with patch.object(EvolutionClient, "send_text", _spy_send), TestClient(app) as client:
         resp = client.post(
             "/webhook", content=body, headers=_signed_headers("app-secret", body)
@@ -220,7 +224,8 @@ def test_meta_post_accepted_with_valid_signature_and_dispatches(
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
     assert len(sent) == 1
-    assert sent[0][0] == "+522001234567"
+    assert sent[0][0] == MX_EXAMPLE_PHONE
+    assert "Private fixture" not in caplog.text and MX_EXAMPLE_PHONE not in caplog.text
 
 
 def test_meta_status_callback_acked_without_dispatch() -> None:
@@ -234,3 +239,14 @@ def test_meta_status_callback_acked_without_dispatch() -> None:
         resp = client.post("/webhook", json=_status_payload())
     assert resp.status_code == 200
     assert sent == []
+
+
+def test_status_event_logs_only_public_delivery_metadata(caplog: pytest.LogCaptureFixture) -> None:
+    payload = _status_payload()
+    update = payload["entry"][0]["changes"][0]["value"]["statuses"][0]
+    update.update(status="failed", errors=[{"code": 131047, "message": "Private fixture data"}])
+    caplog.set_level(logging.INFO, logger="loanbot.webhook")
+    assert parse_meta_inbound(payload) == []
+    assert "failed" in caplog.text and "131047" in caplog.text
+    assert update["recipient_id"] not in caplog.text and update["id"] not in caplog.text
+    assert "Private fixture data" not in caplog.text

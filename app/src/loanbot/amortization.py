@@ -1,17 +1,8 @@
-"""Interest and amortization math + the WhatsApp "tabulador" rendering.
+"""Simple interest, installment schedules, and chat-friendly payment tables.
 
-Money convention of the informal-lending world this bot serves: *simple* interest
-over the whole term — "te presto $1,000 al 10%" means the borrower pays back
-$1,100, full stop. No compounding, no APR. The total is split into N equal cuotas
-(installments) spaced weekly / every 15 days / monthly.
-
-Everything works in integer cents internally so cuotas always add up to the total
-exactly (the last cuota absorbs the rounding remainder — never the first, so early
-payments are round numbers).
-
-The schedule is *derived* from the Loan row (principal, rate, installments,
-frequency, first due date) and never stored: changing the rate or the date after a
-renegotiation automatically reshapes the table with zero migration cost.
+The rate applies once to the principal over the whole loan term. Splitting the
+total in integer cents puts any rounding remainder in the last installment.
+Schedules are derived from the loan row and approved payments.
 """
 
 from __future__ import annotations
@@ -19,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from loanbot.messages import ENGLISH, Messages
 from loanbot.models import Loan, PaymentFrequency
 
 
@@ -44,7 +36,7 @@ def add_months(day: date, months: int) -> date:
 
 
 def _nth_due_date(first_due: date, frequency: PaymentFrequency, n: int) -> date:
-    """Due date of cuota #(n+1), n starting at 0."""
+    """Due date of installment #(n+1), n starting at 0."""
     if n == 0 or frequency is PaymentFrequency.UNICO:
         return first_due
     if frequency is PaymentFrequency.SEMANAL:
@@ -56,9 +48,9 @@ def _nth_due_date(first_due: date, frequency: PaymentFrequency, n: int) -> date:
 
 @dataclass(frozen=True)
 class Installment:
-    number: int          # 1-based cuota number
+    number: int          # 1-based installment number
     due: date
-    amount: float        # this cuota, in pesos
+    amount: float        # this installment, in pesos
     balance_after: float # what remains owed after paying it
 
 
@@ -76,13 +68,13 @@ def schedule(
     rows: list[Installment] = []
     remaining = total_cents
     for i in range(count):
-        cuota = base_cents if i < count - 1 else remaining  # last absorbs rounding
-        remaining -= cuota
+        installment = base_cents if i < count - 1 else remaining  # last absorbs rounding
+        remaining -= installment
         rows.append(
             Installment(
                 number=i + 1,
                 due=_nth_due_date(first_due, frequency, i),
-                amount=cuota / 100,
+                amount=installment / 100,
                 balance_after=remaining / 100,
             )
         )
@@ -91,16 +83,16 @@ def schedule(
 
 @dataclass(frozen=True)
 class NextPayment:
-    number: int    # cuota number this belongs to (1-based)
+    number: int    # installment number this belongs to (1-based)
     due: date
-    amount: float  # what's still owed on it — the *whole* cuota unless partially paid
+    amount: float  # what's still owed on it — the *whole* installment unless partially paid
 
 
 def next_unpaid(rows: list[Installment], paid: float) -> NextPayment | None:
-    """The first cuota that `paid` (total approved payments) hasn't covered yet.
+    """The first installment that `paid` (total approved payments) hasn't covered yet.
 
-    This is what makes a loan in installments behave: once cuota 1 is approved the
-    borrower's next due date moves to cuota 2, so they stop being reminded — and
+    This is what makes a loan in installments behave: once installment 1 is approved the
+    borrower's next due date moves to installment 2, so they stop being reminded — and
     marked overdue — for money they already paid. ``None`` means everything owed is
     covered (the loan should be marked PAID).
     """
@@ -134,20 +126,21 @@ def _money(amount: float) -> str:
     return f"${amount:,.2f}"
 
 
-def render_table(rows: list[Installment]) -> str:
-    """Monospace tabulador for WhatsApp (wrapped in ``` by the caller's message).
+def render_table(rows: list[Installment], messages: Messages = ENGLISH) -> str:
+    """Monospace schedule for WhatsApp (wrapped in ``` by the caller's message).
 
     Kept narrow (~28 chars) so it doesn't wrap on a phone screen:
 
-    #  Fecha     Cuota    Saldo
-    1  05/08/26  $550.00  $550.00
-    2  05/09/26  $550.00  $0.00
+    #  Date        Payment  Balance
+    1  2026-08-05  $550.00  $550.00
+    2  2026-09-05  $550.00  $0.00
     """
-    header = ("#", "Fecha", "Cuota", "Saldo")
+    header = ("#", messages["date_heading"], messages["payment_heading"],
+              messages["balance_heading"])
     body = [
         (
             str(r.number),
-            r.due.strftime("%d/%m/%y"),
+            r.due.strftime("%d/%m/%y") if messages.language == "es_MX" else r.due.isoformat(),
             _money(r.amount),
             _money(r.balance_after),
         )
@@ -159,11 +152,11 @@ def render_table(rows: list[Installment]) -> str:
     ]
     lines = []
     for col in [header, *body]:
-        num, fecha, cuota, saldo = (
+        num, due, payment, balance = (
             col[0].ljust(widths[0]),
             col[1].ljust(widths[1]),
             col[2].rjust(widths[2]),
             col[3].rjust(widths[3]),
         )
-        lines.append(f"{num}  {fecha}  {cuota}  {saldo}")
+        lines.append(f"{num}  {due}  {payment}  {balance}")
     return "\n".join(lines)

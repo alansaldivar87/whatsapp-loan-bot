@@ -7,25 +7,26 @@ without a live WhatsApp connection, keeping ban-risk at zero while we build.
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from loanbot import webhook as webhook_mod
 from loanbot.config import get_settings
+from loanbot.evolution_client import EvolutionClient
 from loanbot.main import app
 from loanbot.webhook import parse_inbound
 
 
-def _upsert(text_node: dict[str, Any], jid: str = "5212001234567@s.whatsapp.net",
+def _upsert(text_node: dict[str, Any], jid: str = "12025550104@s.whatsapp.net",
             from_me: bool = False) -> dict[str, Any]:
     return {
         "event": "messages.upsert",
         "instance": "loanbot",
         "data": {
             "key": {"remoteJid": jid, "fromMe": from_me, "id": "ABC123"},
-            "pushName": "Juan",
+            "pushName": "Demo",
             "message": text_node,
             "messageType": "conversation",
             "messageTimestamp": 1700000000,
@@ -36,10 +37,10 @@ def _upsert(text_node: dict[str, Any], jid: str = "5212001234567@s.whatsapp.net"
 def test_parse_simple_conversation() -> None:
     msg = parse_inbound(_upsert({"conversation": "hola"}))
     assert msg is not None
-    assert msg.sender_e164 == "+522001234567"
+    assert msg.sender_e164 == "+12025550104"
     assert msg.text == "hola"
     assert msg.from_me is False
-    assert msg.push_name == "Juan"
+    assert msg.push_name == "Demo"
 
 
 def test_parse_extended_text() -> None:
@@ -85,10 +86,14 @@ def test_parse_empty_text_message() -> None:
 
 
 def test_webhook_endpoint_accepts_payload() -> None:
-    with TestClient(app) as client:
+    with (
+        patch.object(EvolutionClient, "send_text", new_callable=AsyncMock) as send,
+        TestClient(app) as client,
+    ):
         resp = client.post("/webhook", json=_upsert({"conversation": "hola"}))
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
+    send.assert_awaited_once()
 
 
 def test_webhook_endpoint_tolerates_garbage() -> None:
@@ -101,7 +106,6 @@ def test_webhook_skips_dispatch_for_empty_text() -> None:
     """A sticker / voice / image-without-caption must not trigger an outbound message.
     We patch ``send_text`` to detect any call — if the webhook were to dispatch
     despite the empty text, this test would record a recipient and fail."""
-    from loanbot.evolution_client import EvolutionClient
     sent: list[str] = []
 
     async def _spy_send(self: EvolutionClient, to: str, text: str) -> bool:  # noqa: ARG001
