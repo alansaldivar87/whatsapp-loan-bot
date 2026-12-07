@@ -1,0 +1,56 @@
+[project]
+name = "loanbot"
+version = "0.1.0"
+description = "WhatsApp loan-reminder bot (Evolution API + FastAPI)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "sqlmodel>=0.0.22",
+    "pydantic-settings>=2.6",
+    "httpx>=0.28",
+    "apscheduler>=3.11",
+    "phonenumbers>=8.13",      # robust E.164 validation/formatting
+    "psycopg[binary]>=3.2",    # Postgres driver (used on the VPS; SQLite for local dev)
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/loanbot"]
+
+# --- Tooling: enterprise defaults so quality is enforced from day 1 ---
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# E/F=pyflakes+pycodestyle, I=isort, UP=pyupgrade, B=bugbear, SIM=simplify
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = []
+mypy_path = "src"
+
+# APScheduler ships no type stubs / py.typed marker; don't fail strict mode on it.
+[[tool.mypy.overrides]]
+module = "apscheduler.*"
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+testpaths = ["tests"]

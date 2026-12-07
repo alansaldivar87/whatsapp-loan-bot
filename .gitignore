@@ -1,0 +1,57 @@
+# Secrets — never commit
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Local database / data
+*.db
+*.sqlite3
+
+# Console-provider demo transcript (scripts/demo_conversation.py)
+demo_outbox.jsonl
+
+# Evolution / docker local data
+evolution_instances/
+postgres_data/
+
+# WhatsApp pairing QR — a live credential (anyone who scans it links the bot's
+# session). connect.ps1 writes it to infra/qr.png; never commit it.
+qr.png
+infra/qr.png
+
+# Local agent tooling (not part of the deliverable)
+.harness/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local credentials, lender data, and backups
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.jsonl
+*.log
+*.sql.gz
+*.dump
+*.bak
+*.tgz
+*.tar.gz
+backups/
+*.sql
+!infra/postgres/init.sql
